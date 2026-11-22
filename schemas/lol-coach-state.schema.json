@@ -1,0 +1,943 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://local.lol-coach/schemas/lol-coach-state.schema.json",
+  "title": "LOL Coach State",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "collectedAt",
+    "source",
+    "phase",
+    "summoner",
+    "lobby",
+    "champSelect",
+    "liveGame",
+    "postGame",
+    "recentMatches",
+    "availability"
+  ],
+  "properties": {
+    "schemaVersion": {
+      "type": "string",
+      "const": "0.1.0"
+    },
+    "collectedAt": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "source": {
+      "$ref": "#/$defs/source"
+    },
+    "phase": {
+      "enum": [
+        "none",
+        "lobby",
+        "champ_select",
+        "loading",
+        "in_game",
+        "post_game",
+        "unknown"
+      ]
+    },
+    "summoner": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/summoner"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "lobby": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/lobby"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "champSelect": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/champSelect"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "liveGame": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/liveGame"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "postGame": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/matchSummary"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "recentMatches": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/matchSummary"
+      }
+    },
+    "availability": {
+      "$ref": "#/$defs/availability"
+    }
+  },
+  "$defs": {
+    "source": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "client",
+        "region",
+        "locale"
+      ],
+      "properties": {
+        "client": {
+          "enum": [
+            "league-client",
+            "riot-client",
+            "live-client-data",
+            "mixed"
+          ]
+        },
+        "region": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "locale": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "availability": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "leagueClientApi",
+        "riotClientApi",
+        "liveClientDataApi"
+      ],
+      "properties": {
+        "leagueClientApi": {
+          "type": "boolean"
+        },
+        "riotClientApi": {
+          "type": "boolean"
+        },
+        "liveClientDataApi": {
+          "type": "boolean"
+        }
+      }
+    },
+    "summoner": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "summonerId",
+        "puuidHash",
+        "displayName",
+        "level",
+        "profileIconId"
+      ],
+      "properties": {
+        "summonerId": {
+          "type": "integer"
+        },
+        "puuidHash": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "displayName": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "level": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "profileIconId": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      }
+    },
+    "lobby": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "queueId",
+        "gameMode",
+        "members"
+      ],
+      "properties": {
+        "queueId": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "gameMode": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "members": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/lobbyMember"
+          }
+        }
+      }
+    },
+    "lobbyMember": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "summonerId",
+        "isLocalPlayer"
+      ],
+      "properties": {
+        "summonerId": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "isLocalPlayer": {
+          "type": "boolean"
+        }
+      }
+    },
+    "champSelect": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "timer",
+        "localPlayerCellId",
+        "myTeam",
+        "theirTeam",
+        "bans",
+        "actions"
+      ],
+      "properties": {
+        "timer": {
+          "$ref": "#/$defs/champSelectTimer"
+        },
+        "localPlayerCellId": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "myTeam": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/champSelectPlayer"
+          }
+        },
+        "theirTeam": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/champSelectPlayer"
+          }
+        },
+        "bans": {
+          "$ref": "#/$defs/bans"
+        },
+        "actions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/champSelectAction"
+          }
+        }
+      }
+    },
+    "champSelectTimer": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "phase",
+        "adjustedTimeLeftMs"
+      ],
+      "properties": {
+        "phase": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "adjustedTimeLeftMs": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      }
+    },
+    "champSelectPlayer": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "cellId",
+        "isLocalPlayer",
+        "championId",
+        "assignedPosition",
+        "spell1Id",
+        "spell2Id",
+        "pickIntentChampionId"
+      ],
+      "properties": {
+        "cellId": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "isLocalPlayer": {
+          "type": "boolean"
+        },
+        "championId": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "assignedPosition": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "spell1Id": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "spell2Id": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "pickIntentChampionId": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      }
+    },
+    "bans": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "myTeamBans",
+        "theirTeamBans"
+      ],
+      "properties": {
+        "myTeamBans": {
+          "type": "array",
+          "items": {
+            "type": "integer"
+          }
+        },
+        "theirTeamBans": {
+          "type": "array",
+          "items": {
+            "type": "integer"
+          }
+        }
+      }
+    },
+    "champSelectAction": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "type",
+        "actorCellId",
+        "championId",
+        "completed",
+        "isInProgress"
+      ],
+      "properties": {
+        "type": {
+          "enum": [
+            "pick",
+            "ban",
+            "unknown"
+          ]
+        },
+        "actorCellId": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "championId": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "completed": {
+          "type": "boolean"
+        },
+        "isInProgress": {
+          "type": "boolean"
+        }
+      }
+    },
+    "liveGame": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "gameTimeSec",
+        "map",
+        "gameMode",
+        "localPlayer",
+        "teams",
+        "objectives",
+        "events"
+      ],
+      "properties": {
+        "gameTimeSec": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "map": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "gameMode": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "localPlayer": {
+          "$ref": "#/$defs/livePlayer"
+        },
+        "teams": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/liveTeam"
+          }
+        },
+        "objectives": {
+          "$ref": "#/$defs/objectives"
+        },
+        "events": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/gameEvent"
+          }
+        }
+      }
+    },
+    "liveTeam": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "side",
+        "players"
+      ],
+      "properties": {
+        "side": {
+          "enum": [
+            "blue",
+            "red",
+            "unknown"
+          ]
+        },
+        "players": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/livePlayer"
+          }
+        }
+      }
+    },
+    "livePlayer": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "riotId",
+        "championName",
+        "level",
+        "position",
+        "score",
+        "economy",
+        "items",
+        "summonerSpells"
+      ],
+      "properties": {
+        "riotId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "championName": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "level": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "position": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "score": {
+          "$ref": "#/$defs/liveScore"
+        },
+        "economy": {
+          "$ref": "#/$defs/liveEconomy"
+        },
+        "items": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/liveItem"
+          }
+        },
+        "summonerSpells": {
+          "$ref": "#/$defs/summonerSpells"
+        }
+      }
+    },
+    "liveScore": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kills",
+        "deaths",
+        "assists",
+        "creepScore",
+        "visionScore"
+      ],
+      "properties": {
+        "kills": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "deaths": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "assists": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "creepScore": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "visionScore": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      }
+    },
+    "liveEconomy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "currentGold",
+        "totalGold"
+      ],
+      "properties": {
+        "currentGold": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "totalGold": {
+          "type": [
+            "number",
+            "null"
+          ]
+        }
+      }
+    },
+    "liveItem": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "itemId",
+        "slot"
+      ],
+      "properties": {
+        "itemId": {
+          "type": "integer"
+        },
+        "slot": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      }
+    },
+    "summonerSpells": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "spell1",
+        "spell2"
+      ],
+      "properties": {
+        "spell1": {
+          "type": [
+            "string",
+            "integer",
+            "null"
+          ]
+        },
+        "spell2": {
+          "type": [
+            "string",
+            "integer",
+            "null"
+          ]
+        }
+      }
+    },
+    "objectives": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "dragon",
+        "baron",
+        "herald",
+        "turrets"
+      ],
+      "properties": {
+        "dragon": {
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "baron": {
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "herald": {
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "turrets": {
+          "type": "array"
+        }
+      }
+    },
+    "gameEvent": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "timeSec",
+        "type",
+        "actor",
+        "target",
+        "assistants"
+      ],
+      "properties": {
+        "timeSec": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "type": {
+          "type": "string"
+        },
+        "actor": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "target": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "assistants": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "matchSummary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "gameId",
+        "queueId",
+        "gameMode",
+        "gameDurationSec",
+        "championId",
+        "result",
+        "score",
+        "economy",
+        "damage",
+        "items",
+        "spells",
+        "perks"
+      ],
+      "properties": {
+        "gameId": {
+          "type": "integer"
+        },
+        "queueId": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "gameMode": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "gameDurationSec": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "championId": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "result": {
+          "enum": [
+            "win",
+            "loss",
+            "remake",
+            "unknown"
+          ]
+        },
+        "score": {
+          "$ref": "#/$defs/matchScore"
+        },
+        "economy": {
+          "$ref": "#/$defs/matchEconomy"
+        },
+        "damage": {
+          "$ref": "#/$defs/matchDamage"
+        },
+        "items": {
+          "type": "array",
+          "items": {
+            "type": "integer"
+          }
+        },
+        "spells": {
+          "type": "array",
+          "items": {
+            "type": "integer"
+          }
+        },
+        "perks": {
+          "$ref": "#/$defs/perks"
+        }
+      }
+    },
+    "matchScore": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kills",
+        "deaths",
+        "assists",
+        "creepScore",
+        "visionScore"
+      ],
+      "properties": {
+        "kills": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "deaths": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "assists": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "creepScore": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "visionScore": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      }
+    },
+    "matchEconomy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "goldEarned",
+        "goldSpent"
+      ],
+      "properties": {
+        "goldEarned": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "goldSpent": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      }
+    },
+    "matchDamage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "toChampions",
+        "taken",
+        "toObjectives",
+        "toTurrets"
+      ],
+      "properties": {
+        "toChampions": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "taken": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "toObjectives": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "toTurrets": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      }
+    },
+    "perks": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "primaryStyle",
+        "subStyle",
+        "selected"
+      ],
+      "properties": {
+        "primaryStyle": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "subStyle": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "selected": {
+          "type": "array",
+          "items": {
+            "type": "integer"
+          }
+        }
+      }
+    }
+  }
+}

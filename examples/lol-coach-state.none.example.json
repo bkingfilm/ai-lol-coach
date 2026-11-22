@@ -1,0 +1,27 @@
+{
+  "schemaVersion": "0.1.0",
+  "collectedAt": "2026-06-24T16:00:00+08:00",
+  "source": {
+    "client": "league-client",
+    "region": "TENCENT",
+    "locale": "zh_CN"
+  },
+  "phase": "none",
+  "summoner": {
+    "summonerId": 0,
+    "puuidHash": "sha256:redacted",
+    "displayName": null,
+    "level": 0,
+    "profileIconId": 0
+  },
+  "lobby": null,
+  "champSelect": null,
+  "liveGame": null,
+  "postGame": null,
+  "recentMatches": [],
+  "availability": {
+    "leagueClientApi": true,
+    "riotClientApi": true,
+    "liveClientDataApi": false
+  }
+}
