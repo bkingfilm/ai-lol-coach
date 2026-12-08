@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import asyncio
+import ctypes
 import json
 import queue
 import threading
@@ -14,6 +15,13 @@ import tkinter as tk
 import urllib.request
 import webbrowser
 from tkinter import ttk
+
+
+def _is_windows_admin() -> bool:
+    try:
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except Exception:
+        return True
 
 OPENAI_KEY_URL = "https://platform.openai.com/api-keys"
 DOUBAO_KEY_URL = "https://console.volcengine.com/speech/app"
@@ -79,6 +87,8 @@ class App:
         self.config = vc.load_config()
         self.engine: vc.VoiceCoach | None = None
         self.engine_thread: threading.Thread | None = None
+        self._restart_job: str | None = None
+        self._active_signature: tuple | None = None
         self.log_queue: queue.Queue[str] = queue.Queue()
         vc.LOG = self.log  # 引擎内部日志也进面板
 
@@ -95,6 +105,8 @@ class App:
         self.root.geometry("600x920")
         self.root.minsize(540, 820)
         self._build_ui()
+        if not _is_windows_admin():
+            self.log("⚠ 当前未以管理员权限运行：若切进英雄联盟窗口后按热键没反应，请关闭后右键『以管理员身份运行』（打包版 exe 默认自动提权）。")
         self._pump_logs()
 
     # ---------- UI ----------
@@ -459,14 +471,50 @@ class App:
         current = next((label for name, label in pairs if name == saved), labels[0])
         self.voice_var.set(current)
 
+    def _engine_signature(self) -> tuple:
+        p = self.config.get("provider", "openai")
+        return (
+            p,
+            self.config.get(self._voice_key(p)),
+            self.config.get("input_device"),
+            self.config.get("output_device"),
+            self.config.get("hotkey_scan"),
+            self.config.get("proxy") if p == "openai" else "",
+            self.key_var.get().strip() if p == "openai" else "",
+            self.config.get("qwen_api_key") if p == "qwen" else "",
+            self.config.get("qwen_workspace") if p == "qwen" else "",
+            self.config.get("doubao_app_id") if p == "doubao" else "",
+            self.config.get("doubao_access_key") if p == "doubao" else "",
+        )
+
+    def _schedule_restart(self, reason: str) -> None:
+        if self.engine is None and self._restart_job is None:
+            return
+        if self._restart_job is not None:
+            try:
+                self.root.after_cancel(self._restart_job)
+            except Exception:
+                pass
+            self._restart_job = None
+        self.log(reason)
+        old_thread = self.engine_thread
+        self._stop_engine()
+
+        def _wait_and_start(tries: int = 0) -> None:
+            self._restart_job = None
+            if old_thread is not None and old_thread.is_alive() and tries < 10:
+                self._restart_job = self.root.after(150, lambda: _wait_and_start(tries + 1))
+                return
+            self._start_engine()
+
+        self._restart_job = self.root.after(250, _wait_and_start)
+
     def _on_provider_changed(self) -> None:
         self.config["provider"] = self._current_provider()
         self._refresh_provider_widgets()
         self._collect_config()
-        if self.engine is not None:
-            self.log("供应商已切换，正在重启教练…")
-            self._stop_engine()
-            self.root.after(600, self._start_engine)
+        if self.engine is not None and self._engine_signature() != self._active_signature:
+            self._schedule_restart("供应商已切换，正在重启教练…")
 
     def _open_apply(self, url: str, guide: str) -> None:
         webbrowser.open(url)
@@ -517,10 +565,8 @@ class App:
 
     def _on_setting_changed(self) -> None:
         self._collect_config()
-        if self.engine is not None:
-            self.log("设置已修改，正在重启教练…")
-            self._stop_engine()
-            self.root.after(600, self._start_engine)
+        if self.engine is not None and self._engine_signature() != self._active_signature:
+            self._schedule_restart("设置已修改，正在重启教练…")
 
     def _on_proactive_changed(self) -> None:
         self.config["proactive"] = self.proactive_var.get()
@@ -560,9 +606,8 @@ class App:
             self.footer_label.config(text=f"按住 {name} 说话，松开等回答")
         self.hotkey_btn.config(state="normal")
         self.log(f"热键已设为: {name}")
-        if self.engine is not None:
-            self._stop_engine()
-            self.root.after(600, self._start_engine)
+        if self.engine is not None and self._engine_signature() != self._active_signature:
+            self._schedule_restart("热键已更新，正在重启教练…")
 
     # ---------- 试听 ----------
 
@@ -673,12 +718,14 @@ class App:
 
         self.engine_thread = threading.Thread(target=_run_engine, daemon=True)
         self.engine_thread.start()
+        self._active_signature = self._engine_signature()
         self._set_status("running")
 
     def _stop_engine(self) -> None:
         if self.engine is not None:
             self.engine.stop()
             self.engine = None
+        self._active_signature = None
         self._set_status("stopped")
 
     def run(self) -> None:
@@ -692,4 +739,3 @@ class App:
 
 if __name__ == "__main__":
     App().run()
-

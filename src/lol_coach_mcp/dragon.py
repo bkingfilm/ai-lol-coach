@@ -18,8 +18,9 @@ else:
 
 _ITEMS: dict | None = None
 _VERSION: str | None = None
-_CHAMPS: dict | None = None       # key(英文) -> {name, id}
+_CHAMPS: dict | None = None       # key(英文) -> {name, id, title, info, tags}
 _CHAMP_BY_ID: dict | None = None  # 数字 id -> 中文名
+_CHAMP_LOWER: dict | None = None  # 小写英文名/称号/人名 -> 中文名
 _SPELLS = {  # 召唤师技能 ID -> 中文名（固定不变，硬编码免联网）
     1: "净化", 3: "虚弱", 4: "闪现", 6: "幽灵疾步", 7: "治疗", 11: "惩戒",
     12: "传送", 13: "清晰术", 14: "点燃", 21: "屏障", 32: "标记",
@@ -90,12 +91,12 @@ def version() -> str | None:
 
 
 def ensure_champs() -> None:
-    global _CHAMPS, _CHAMP_BY_ID
+    global _CHAMPS, _CHAMP_BY_ID, _CHAMP_LOWER
     if _CHAMPS is not None:
         return
     ensure_loaded()
     if not _VERSION:
-        _CHAMPS, _CHAMP_BY_ID = {}, {}
+        _CHAMPS, _CHAMP_BY_ID, _CHAMP_LOWER = {}, {}, {}
         return
     cache_file = CACHE_DIR / f"champs_zh_{_VERSION}.json"
     try:
@@ -109,16 +110,76 @@ def ensure_champs() -> None:
         champs = data.get("data", {})
         _CHAMPS = champs
         _CHAMP_BY_ID = {int(c["key"]): c["name"] for c in champs.values()}
+        lower_map: dict[str, str] = {}
+        for eng_key, c in champs.items():
+            zh_name = c.get("name") or eng_key
+            lower_map[eng_key.lower()] = zh_name
+            if c.get("id"):
+                lower_map[str(c["id"]).lower()] = zh_name
+            if c.get("name"):
+                lower_map[str(c["name"]).lower()] = zh_name
+            if c.get("title"):
+                lower_map[str(c["title"]).lower()] = zh_name
+        _CHAMP_LOWER = lower_map
     except Exception:
-        _CHAMPS, _CHAMP_BY_ID = {}, {}
+        _CHAMPS, _CHAMP_BY_ID, _CHAMP_LOWER = {}, {}, {}
 
 
 def champion_name(champ_id) -> str | None:
     ensure_champs()
     try:
-        return (_CHAMP_BY_ID or {}).get(int(champ_id))
+        cid = int(champ_id)
+        if cid <= 0:
+            return None
+        return (_CHAMP_BY_ID or {}).get(cid)
     except (TypeError, ValueError):
         return None
+
+
+def resolve_champion_zh(name_or_id, raw_name: str | None = None) -> str | None:
+    """把数字 ID、英文内部名（含 game_character_displayname_Xxx）或别称统一解析为中文英雄名。"""
+    if name_or_id is not None:
+        by_id = champion_name(name_or_id)
+        if by_id:
+            return by_id
+    ensure_champs()
+    lookup = _CHAMP_LOWER or {}
+    for candidate in (raw_name, name_or_id):
+        if not candidate or not isinstance(candidate, str):
+            continue
+        cleaned = candidate.strip()
+        if not cleaned:
+            continue
+        if "displayname_" in cleaned.lower():
+            cleaned = cleaned.rsplit("_", 1)[-1]
+        hit = lookup.get(cleaned.lower())
+        if hit:
+            return hit
+    return str(name_or_id).strip() if isinstance(name_or_id, str) and name_or_id.strip() else None
+
+
+def champion_profile(champ_id) -> dict | None:
+    """返回英雄的伤害倾向与职业标签，供选人阶段做零成本阵容体检。"""
+    ensure_champs()
+    try:
+        cid = int(champ_id)
+    except (TypeError, ValueError):
+        return None
+    if cid <= 0:
+        return None
+    for c in (_CHAMPS or {}).values():
+        if int(c.get("key", 0)) == cid:
+            info = c.get("info") or {}
+            atk = int(info.get("attack") or 0)
+            mag = int(info.get("magic") or 0)
+            if atk - mag >= 3:
+                dmg = "AD"
+            elif mag - atk >= 3:
+                dmg = "AP"
+            else:
+                dmg = "MIX"
+            return {"name": c.get("name"), "title": c.get("title"), "damageType": dmg, "tags": c.get("tags") or []}
+    return None
 
 
 def spell_name(spell_id) -> str | None:
@@ -134,13 +195,35 @@ def item_name(item_id) -> str | None:
     return entry.get("name") if entry else None
 
 
+def item_price(item_id) -> int:
+    """返回装备总价（金币），用于根据 2999 装备栏实时估算双方装备经济差。"""
+    if not item_id:
+        return 0
+    try:
+        iid = int(item_id)
+    except (TypeError, ValueError):
+        return 0
+    if _CLIENT_ITEM_PRICES and iid in _CLIENT_ITEM_PRICES:
+        return _CLIENT_ITEM_PRICES[iid]
+    ensure_loaded()
+    entry = (_ITEMS or {}).get(str(iid))
+    if entry:
+        total = (entry.get("gold") or {}).get("total")
+        if isinstance(total, (int, float)):
+            return int(total)
+    return 0
+
+
 # ---------- 本机客户端数据（首选：与玩家客户端版本永远一致，含完整属性） ----------
 
 import re as _re
+import time as _time
 
 _CLIENT_ITEMS: list | None = None
+_CLIENT_ITEM_PRICES: dict[int, int] | None = None
 _CLIENT_CHAMPS: dict | None = None   # 中文名/称号 -> id
 _CLIENT_PATCH: str | None = None
+_CLIENT_PATCH_AT: float = 0.0
 _CLIENT_ITEMS_PATCH: str | None = None
 
 
@@ -157,9 +240,13 @@ def _plain(html: str) -> str:
 
 
 def client_patch() -> str | None:
-    """客户端实际游戏版本，如 16.23（腾讯服）。"""
-    global _CLIENT_PATCH
-    raw = _lcu("/lol-patch/v1/game-version")  # 每次现查：客户端更新版本后立刻跟上
+    """客户端实际游戏版本，如 16.23（腾讯服）。缓存 120 秒减少热键问答时的重复请求。"""
+    global _CLIENT_PATCH, _CLIENT_PATCH_AT
+    now = _time.monotonic()
+    if _CLIENT_PATCH and now - _CLIENT_PATCH_AT < 120:
+        return _CLIENT_PATCH
+    raw = _lcu("/lol-patch/v1/game-version")
+    _CLIENT_PATCH_AT = now
     m = _re.match(r"(\d+)\.(\d+)", raw) if isinstance(raw, str) else None
     if m:
         _CLIENT_PATCH = f"{m.group(1)}.{m.group(2)}"
@@ -168,13 +255,17 @@ def client_patch() -> str | None:
 
 def _client_sr_items() -> list:
     """召唤师峡谷商店装备：4 位数 id（斗魂/大乱斗等变体是 6 位数）、在售、非奥恩升级、≥900 金。"""
-    global _CLIENT_ITEMS, _CLIENT_ITEMS_PATCH
+    global _CLIENT_ITEMS, _CLIENT_ITEMS_PATCH, _CLIENT_ITEM_PRICES
     patch = client_patch()
     if _CLIENT_ITEMS is None or _CLIENT_ITEMS_PATCH != patch:  # 版本变了就重读
         _CLIENT_ITEMS_PATCH = patch
         data = _lcu("/lol-game-data/assets/v1/items.json")
         if not isinstance(data, list):
             return []
+        _CLIENT_ITEM_PRICES = {
+            int(it["id"]): int(it.get("priceTotal") or 0)
+            for it in data if isinstance(it, dict) and isinstance(it.get("id"), int)
+        }
         ensure_loaded()
         sr_ids = {int(k) for k, v in (_ITEMS or {}).items()
                   if v.get("maps", {}).get("11") and k.isdigit()}  # ddragon 的峡谷标记做交叉校验

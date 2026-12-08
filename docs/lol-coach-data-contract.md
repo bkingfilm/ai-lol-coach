@@ -7,7 +7,8 @@
 - 只保留教练分析需要的数据，不保存完整原始接口响应。
 - 不包含本地认证 token、lockfile 内容、客户端启动参数、机器路径。
 - 所有阶段共用同一个顶层结构，缺失的数据用 `null` 或空数组表示。
-- 英雄、装备、召唤师技能等先保留 Riot/客户端 ID，后续可再加静态资源映射名称。
+- 英雄、装备、召唤师技能同时提供客户端原始 ID 与当前版本简体中文名映射，避免模型因记忆过时认错 ID。
+- 对局中默认通过本机开放的 `127.0.0.1:2999`（Live Client Data API）读取完整实时状态；仅在加载界面（`loading`）或端口暂未就绪时退回 LCU 十人阵容兜底。
 
 ## Top Level
 
@@ -142,18 +143,87 @@
 - 识别己方阵容缺口和对线风险。
 - 不做自动选英雄、自动禁用、自动操作客户端。
 
-## Live Game
+## Live Game (`127.0.0.1:2999` 实时战局)
+
+`get_live_game_summary` 在代码侧预计算好场上存活对比、双方成装经济差、头号肥点威胁、全资源刷新倒计时与脱敏后的事件英雄归属（绝不透传玩家召唤师名/Riot ID）：
 
 ```json
 {
   "gameTimeSec": 600,
-  "map": "Summoner's Rift",
+  "gameTimeText": "10:00",
+  "aliveCount": {
+    "myTeam": 5,
+    "enemyTeam": 4
+  },
+  "economySummary": {
+    "myTeamItemsGold": 16200,
+    "enemyTeamItemsGold": 14800,
+    "teamItemsGoldDiff": 1400,
+    "mostFedEnemy": {
+      "championName": "影流之主",
+      "positionZh": "中单",
+      "level": 9,
+      "kda": "3/1/1",
+      "itemsGold": 3400
+    },
+    "mostFedAlly": {
+      "championName": "九尾妖狐",
+      "positionZh": "中单",
+      "level": 9,
+      "kda": "2/1/3",
+      "itemsGold": 3600
+    }
+  },
+  "objectivesSummary": {
+    "myDragons": 1,
+    "enemyDragons": 0,
+    "elderKills": 0,
+    "myBarons": 0,
+    "enemyBarons": 0,
+    "myHeralds": 0,
+    "enemyHeralds": 0,
+    "myVoidgrubs": 3,
+    "enemyVoidgrubs": 0,
+    "myTurrets": 1,
+    "enemyTurrets": 0,
+    "dragonSoulClaimed": false
+  },
+  "objectiveTimers": [
+    {
+      "name": "小龙",
+      "spawnsInSec": 120,
+      "spawnsInText": "02:00",
+      "atGameTime": "12:00",
+      "lastKilledSec": 420
+    },
+    {
+      "name": "峡谷先锋",
+      "spawnsInSec": 240,
+      "spawnsInText": "04:00",
+      "atGameTime": "14:00"
+    },
+    {
+      "name": "男爵",
+      "spawnsInSec": 900,
+      "spawnsInText": "15:00",
+      "atGameTime": "25:00"
+    }
+  ],
+  "map": "Map11",
   "gameMode": "CLASSIC",
   "localPlayer": {
-    "riotId": null,
-    "championName": "Ahri",
-    "level": 8,
-    "position": "middle",
+    "championName": "九尾妖狐",
+    "side": "blue",
+    "level": 9,
+    "position": "MIDDLE",
+    "positionZh": "中单",
+    "isDead": false,
+    "respawnTimerSec": 0,
+    "health": {
+      "current": 1120,
+      "max": 1350,
+      "pct": 83
+    },
     "score": {
       "kills": 2,
       "deaths": 1,
@@ -163,42 +233,45 @@
     },
     "economy": {
       "currentGold": 900,
-      "totalGold": 4200
+      "itemsGold": 3600,
+      "totalGold": 4500
     },
     "items": [
       {
-        "itemId": 1056,
+        "itemId": 6655,
+        "name": "卢登的伙伴",
         "slot": 0
       }
     ],
     "summonerSpells": {
-      "spell1": "Flash",
-      "spell2": "Ignite"
+      "spell1": "闪现",
+      "spell2": "点燃"
     }
   },
   "teams": [
     {
       "side": "blue",
+      "relation": "myTeam",
       "players": []
     },
     {
       "side": "red",
+      "relation": "enemyTeam",
       "players": []
     }
   ],
-  "objectives": {
-    "dragon": null,
-    "baron": null,
-    "herald": null,
-    "turrets": []
-  },
-  "events": [
+  "recentEvents": [
     {
-      "timeSec": 510,
+      "timeSec": 585,
+      "timeText": "09:45",
       "type": "ChampionKill",
-      "actor": "Ahri",
-      "target": "Zed",
-      "assistants": ["LeeSin"]
+      "actor": null,
+      "target": null,
+      "actorChampion": "九尾妖狐(我方)",
+      "targetChampion": "影流之主(敌方)",
+      "actorSide": "myTeam",
+      "assistants": [],
+      "assistChampions": ["盲僧(我方)"]
     }
   ]
 }

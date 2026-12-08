@@ -42,6 +42,8 @@ PHASE_MAP = {
 
 _CLIENT_CONTEXT_CACHE: dict[str, Any] | None = None
 _CLIENT_CONTEXT_CACHE_AT = 0.0
+_CLIENT_ONLINE_TTL = 120.0   # 客户端在线时端口和 token 不变，长缓存避免频繁拉起 PowerShell
+_CLIENT_OFFLINE_TTL = 3.5    # 未启动时短缓存，防同一轮连刷多次子进程
 
 DROP_KEYS = {
     "authorization",
@@ -116,10 +118,18 @@ def extract_arg(command_line: str, name: str) -> str | None:
     return match.group(1) or match.group(2)
 
 
-def get_client_context() -> dict[str, Any]:
+def invalidate_client_context() -> None:
     global _CLIENT_CONTEXT_CACHE, _CLIENT_CONTEXT_CACHE_AT
-    if _CLIENT_CONTEXT_CACHE and time.monotonic() - _CLIENT_CONTEXT_CACHE_AT < 5:
-        return _CLIENT_CONTEXT_CACHE
+    _CLIENT_CONTEXT_CACHE = None
+    _CLIENT_CONTEXT_CACHE_AT = 0.0
+
+
+def get_client_context(force: bool = False) -> dict[str, Any]:
+    global _CLIENT_CONTEXT_CACHE, _CLIENT_CONTEXT_CACHE_AT
+    if not force and _CLIENT_CONTEXT_CACHE is not None:
+        ttl = _CLIENT_ONLINE_TTL if _CLIENT_CONTEXT_CACHE.get("running") else _CLIENT_OFFLINE_TTL
+        if time.monotonic() - _CLIENT_CONTEXT_CACHE_AT < ttl:
+            return _CLIENT_CONTEXT_CACHE
     command_line = get_lcu_command_line()
     if not command_line:
         _CLIENT_CONTEXT_CACHE = {
@@ -147,13 +157,20 @@ def basic_auth(token: str) -> str:
     return "Basic " + base64.b64encode(raw).decode("ascii")
 
 
+_NO_PROXY_SSL_CONTEXT = ssl._create_unverified_context()
+_LOCAL_OPENER = urllib.request.build_opener(
+    urllib.request.ProxyHandler({}),
+    urllib.request.HTTPSHandler(context=_NO_PROXY_SSL_CONTEXT),
+)
+
+
 def get_json(url: str, token: str | None = None, timeout: float = 4.0) -> Any:
+    """直连本机 127.0.0.1 回环接口，强制绕过系统代理与 HTTPS_PROXY 环境变量（防 Clash 拦截或超时）。"""
     headers = {}
     if token:
         headers["Authorization"] = basic_auth(token)
     request = urllib.request.Request(url, headers=headers)
-    context = ssl._create_unverified_context()
-    with urllib.request.urlopen(request, timeout=timeout, context=context) as response:
+    with _LOCAL_OPENER.open(request, timeout=timeout) as response:
         body = response.read().decode("utf-8")
     if body == "":
         return None
@@ -175,11 +192,34 @@ def lcu_get(path: str) -> tuple[bool, Any, str | None]:
         return False, None, "league_client_not_running"
     if not ctx["appPort"] or not ctx["remotingAuthToken"]:
         return False, None, "league_client_auth_not_found"
-    return try_get_json(f"https://127.0.0.1:{ctx['appPort']}{path}", ctx["remotingAuthToken"])
+    ok, data, err = try_get_json(f"https://127.0.0.1:{ctx['appPort']}{path}", ctx["remotingAuthToken"])
+    if not ok and err and not err.startswith("http_"):
+        # 客户端可能重启换了端口，刷新一次进程上下文再重试一次
+        invalidate_client_context()
+        ctx = get_client_context(force=True)
+        if ctx["running"] and ctx["appPort"] and ctx["remotingAuthToken"]:
+            return try_get_json(f"https://127.0.0.1:{ctx['appPort']}{path}", ctx["remotingAuthToken"])
+    return ok, data, err
 
 
-def live_get(path: str, timeout: float = 1.0) -> tuple[bool, Any, str | None]:
-    return try_get_json(f"https://127.0.0.1:2999{path}", None, timeout=timeout)
+def live_get(path: str, timeout: float = 1.2, retries: int = 1) -> tuple[bool, Any, str | None]:
+    """读取 127.0.0.1:2999 Live Client Data API（现已重新开放）。支持二次重试防对局刚启动或瞬断。"""
+    last_err: str | None = None
+    attempts = max(1, retries)
+    for idx in range(attempts):
+        ok, data, err = try_get_json(f"https://127.0.0.1:2999{path}", None, timeout=timeout)
+        if ok:
+            return True, data, None
+        last_err = err
+        if err and err.startswith("http_"):
+            # HTTP 404/400 等表示端口已响应但接口未就绪，稍等再试一次
+            if idx + 1 < attempts:
+                time.sleep(0.25)
+                continue
+            break
+        if idx + 1 < attempts:
+            time.sleep(0.2)
+    return False, None, last_err
 
 
 def stable_phase(raw_phase: Any) -> str:
@@ -249,7 +289,7 @@ def get_region_locale() -> dict[str, Any]:
 def availability(live_ok: bool | None = None) -> dict[str, bool]:
     ctx = get_client_context()
     if live_ok is None:
-        live_ok, _, _ = live_get("/liveclientdata/allgamedata")
+        live_ok, _, _ = live_get("/liveclientdata/allgamedata", timeout=0.6, retries=1)
     return {
         "leagueClientApi": bool(ctx["running"] and ctx["appPort"] and ctx["remotingAuthToken"]),
         "riotClientApi": bool(ctx["running"] and ctx["riotClientPort"] and ctx["riotClientAuthToken"]),
@@ -298,16 +338,97 @@ def get_status() -> dict[str, Any]:
     }
 
 
+POSITION_ZH = {
+    "TOP": "上单", "JUNGLE": "打野", "MIDDLE": "中单", "MID": "中单",
+    "BOTTOM": "下路", "BOT": "下路", "UTILITY": "辅助", "SUPPORT": "辅助", "NONE": "未知", "": "未知",
+}
+SMITE_SPELL_ID = 11
+_LCU_NAMES: dict[str, dict[int, str]] = {}
+
+
+def _lcu_names(kind: str) -> dict[int, str]:
+    """英雄/装备中文名，取本机客户端自带数据（离线、与客户端版本一致）。"""
+    if kind not in _LCU_NAMES:
+        path = {"champ": "/lol-game-data/assets/v1/champion-summary.json",
+                "item": "/lol-game-data/assets/v1/items.json"}[kind]
+        ok, data, _ = lcu_get(path)
+        _LCU_NAMES[kind] = {int(x["id"]): x["name"] for x in data if isinstance(x, dict) and "id" in x} if ok and isinstance(data, list) else {}
+    return _LCU_NAMES[kind]
+
+
+def _champ_zh(cid: Any) -> str | None:
+    if not cid:
+        return None
+    try:
+        iid = int(cid)
+        if iid <= 0:
+            return None
+        return _lcu_names("champ").get(iid) or dragon.champion_name(iid) or str(iid)
+    except (TypeError, ValueError):
+        return dragon.resolve_champion_zh(cid) or str(cid)
+
+
+def _items_zh(stats: dict[str, Any]) -> list[str]:
+    names = _lcu_names("item")
+    out = []
+    for i in range(6):  # item6 是饰品眼，不算出装
+        iid = stats.get(f"item{i}")
+        if iid:
+            out.append(names.get(int(iid)) or dragon.item_name(iid) or str(iid))
+    return out
+
+
 def normalize_champ_select_player(raw: dict[str, Any], local_cell_id: int | None) -> dict[str, Any]:
     cell_id = raw.get("cellId")
+    cid = raw.get("championId") or None
+    intent_id = raw.get("championPickIntent") or None
+    pos = raw.get("assignedPosition") or None
+    s1 = raw.get("spell1Id") or None
+    s2 = raw.get("spell2Id") or None
     return {
         "cellId": cell_id,
         "isLocalPlayer": cell_id == local_cell_id,
-        "championId": raw.get("championId") or None,
-        "assignedPosition": raw.get("assignedPosition") or None,
-        "spell1Id": raw.get("spell1Id") or None,
-        "spell2Id": raw.get("spell2Id") or None,
-        "pickIntentChampionId": raw.get("championPickIntent") or None,
+        "championId": cid,
+        "championName": _champ_zh(cid),
+        "assignedPosition": pos,
+        "positionZh": POSITION_ZH.get((pos or "").upper(), pos) if pos else None,
+        "spell1Id": s1,
+        "spell2Id": s2,
+        "spellsZh": [s for s in (dragon.spell_name(s1), dragon.spell_name(s2)) if s],
+        "pickIntentChampionId": intent_id,
+        "pickIntentChampionName": _champ_zh(intent_id),
+    }
+
+
+def _champ_select_team_check(my_team: list[dict[str, Any]]) -> dict[str, Any]:
+    """零成本选人阵容体检：检查打野是否漏带惩戒、伤害结构是否极端偏纯 AD/纯 AP。"""
+    has_smite = any(SMITE_SPELL_ID in (p.get("spell1Id"), p.get("spell2Id")) for p in my_team)
+    has_jungle_pos = any((p.get("assignedPosition") or "").upper() == "JUNGLE" for p in my_team)
+    ad_count = ap_count = mix_count = 0
+    for p in my_team:
+        cid = p.get("championId") or p.get("pickIntentChampionId")
+        prof = dragon.champion_profile(cid) if cid else None
+        if not prof:
+            continue
+        dt = prof.get("damageType")
+        if dt == "AD":
+            ad_count += 1
+        elif dt == "AP":
+            ap_count += 1
+        else:
+            mix_count += 1
+    warnings: list[str] = []
+    if (len(my_team) == 5 or has_jungle_pos) and not has_smite:
+        warnings.append("我方暂无人带惩戒，请确认打野召唤师技能是否漏换")
+    picked_total = ad_count + ap_count + mix_count
+    if picked_total >= 4 and ap_count == 0 and mix_count == 0:
+        warnings.append("我方阵容偏纯物理伤害（菜刀队），敌方叠护甲后中后期极难打，未锁位置建议补法系输出")
+    elif picked_total >= 4 and ad_count == 0 and mix_count == 0:
+        warnings.append("我方阵容偏纯法术伤害，敌方叠魔抗后团战乏力，注意补持续物理输出或早做百分比法穿")
+    return {
+        "hasSmite": has_smite,
+        "damageCounts": {"ad": ad_count, "ap": ap_count, "mixed": mix_count},
+        "warnings": warnings,
     }
 
 
@@ -316,29 +437,38 @@ def normalize_champ_select(raw: dict[str, Any]) -> dict[str, Any]:
     actions = []
     for group in raw.get("actions") or []:
         for action in group:
+            cid = action.get("championId") or None
             actions.append(
                 {
                     "type": action.get("type") if action.get("type") in {"pick", "ban"} else "unknown",
                     "actorCellId": action.get("actorCellId"),
-                    "championId": action.get("championId") or None,
+                    "championId": cid,
+                    "championName": _champ_zh(cid),
                     "completed": bool(action.get("completed")),
                     "isInProgress": bool(action.get("isInProgress")),
                 }
             )
     bans = raw.get("bans") or {}
+    my_bans = [item for item in bans.get("myTeamBans") or [] if item]
+    their_bans = [item for item in bans.get("theirTeamBans") or [] if item]
     timer = raw.get("timer") or {}
+    my_team = [normalize_champ_select_player(player, local_cell_id) for player in raw.get("myTeam") or []]
+    their_team = [normalize_champ_select_player(player, local_cell_id) for player in raw.get("theirTeam") or []]
     return {
         "timer": {
             "phase": timer.get("phase"),
             "adjustedTimeLeftMs": timer.get("adjustedTimeLeftInPhase"),
         },
         "localPlayerCellId": local_cell_id,
-        "myTeam": [normalize_champ_select_player(player, local_cell_id) for player in raw.get("myTeam") or []],
-        "theirTeam": [normalize_champ_select_player(player, local_cell_id) for player in raw.get("theirTeam") or []],
+        "myTeam": my_team,
+        "theirTeam": their_team,
         "bans": {
-            "myTeamBans": [item for item in bans.get("myTeamBans") or [] if item],
-            "theirTeamBans": [item for item in bans.get("theirTeamBans") or [] if item],
+            "myTeamBans": my_bans,
+            "theirTeamBans": their_bans,
+            "myTeamBansZh": [_champ_zh(x) or str(x) for x in my_bans],
+            "theirTeamBansZh": [_champ_zh(x) or str(x) for x in their_bans],
         },
+        "teamCheck": _champ_select_team_check(my_team),
         "actions": actions,
     }
 
@@ -396,27 +526,64 @@ def normalize_live_item(raw: dict[str, Any], index: int) -> dict[str, Any] | Non
     item_id = raw.get("itemID") or raw.get("itemId")
     if not item_id:
         return None
+    iid = int(item_id)
+    count = max(1, int(raw.get("count") or 1))
+    raw_price = raw.get("price")
+    unit_price = int(raw_price) if isinstance(raw_price, (int, float)) and raw_price > 0 else dragon.item_price(iid)
     return {
-        "itemId": int(item_id),
-        "name": dragon.item_name(item_id) or raw.get("displayName"),
+        "itemId": iid,
+        "name": _lcu_names("item").get(iid) or dragon.item_name(iid) or raw.get("displayName"),
         "slot": raw.get("slot", index),
+        "count": count,
+        "totalPrice": unit_price * count,
     }
 
 
 def normalize_live_player(raw: dict[str, Any], active_player: dict[str, Any] | None = None) -> dict[str, Any]:
     scores = raw.get("scores") or {}
+    has_active = bool(active_player)
     active_player = active_player or {}
     items = []
+    items_gold = 0
     for index, item in enumerate(raw.get("items") or []):
         normalized = normalize_live_item(item, index)
         if normalized:
+            # slot 6 为免费饰品槽，只累计真实商店装备价格
+            if normalized.get("slot") != 6:
+                items_gold += int(normalized.get("totalPrice") or 0)
             items.append(normalized)
     spells = raw.get("summonerSpells") or {}
-    return {
+    sp1 = (spells.get("summonerSpellOne") or {}).get("displayName")
+    sp2 = (spells.get("summonerSpellTwo") or {}).get("displayName")
+    pos_raw = raw.get("position") or raw.get("teamPosition") or ""
+    pos_zh = POSITION_ZH.get(str(pos_raw).upper(), pos_raw or "未知")
+    if pos_zh == "未知" and any(s and ("惩戒" in str(s) or "smite" in str(s).lower()) for s in (sp1, sp2)):
+        pos_zh = "打野"
+
+    is_dead = bool(raw.get("isDead", False))
+    respawn_sec = int(round(float(raw.get("respawnTimer") or 0))) if is_dead else 0
+    cur_gold_raw = raw.get("currentGold", active_player.get("currentGold") if has_active else None)
+    cur_gold = int(round(float(cur_gold_raw))) if isinstance(cur_gold_raw, (int, float)) else None
+    total_gold_raw = raw.get("totalGold", active_player.get("totalGold") if has_active else None)
+    if isinstance(total_gold_raw, (int, float)):
+        total_gold = int(round(float(total_gold_raw)))
+    elif cur_gold is not None:
+        total_gold = cur_gold + items_gold
+    else:
+        total_gold = items_gold
+
+    champ_zh = (
+        dragon.resolve_champion_zh(raw.get("championName"), raw.get("rawChampionName"))
+        or raw.get("championName")
+    )
+    result: dict[str, Any] = {
         "riotId": raw.get("riotId") or raw.get("summonerName"),
-        "championName": raw.get("championName"),
-        "level": raw.get("level"),
-        "position": raw.get("position") or raw.get("teamPosition"),
+        "championName": champ_zh,
+        "level": raw.get("level", active_player.get("level") if has_active else None),
+        "position": pos_raw or None,
+        "positionZh": pos_zh,
+        "isDead": is_dead,
+        "respawnTimerSec": respawn_sec,
         "score": {
             "kills": scores.get("kills"),
             "deaths": scores.get("deaths"),
@@ -425,62 +592,259 @@ def normalize_live_player(raw: dict[str, Any], active_player: dict[str, Any] | N
             "visionScore": scores.get("wardScore"),
         },
         "economy": {
-            "currentGold": raw.get("currentGold", active_player.get("currentGold")),
-            "totalGold": raw.get("totalGold", active_player.get("totalGold")),
+            "currentGold": cur_gold,
+            "itemsGold": items_gold,
+            "totalGold": total_gold,
         },
         "items": items,
         "summonerSpells": {
-            "spell1": (spells.get("summonerSpellOne") or {}).get("displayName"),
-            "spell2": (spells.get("summonerSpellTwo") or {}).get("displayName"),
+            "spell1": sp1,
+            "spell2": sp2,
         },
     }
+    if has_active:
+        cstats = active_player.get("championStats") or {}
+        max_hp = cstats.get("maxHealth")
+        cur_hp = cstats.get("currentHealth")
+        if isinstance(max_hp, (int, float)) and max_hp > 0 and isinstance(cur_hp, (int, float)):
+            result["health"] = {
+                "current": int(round(cur_hp)),
+                "max": int(round(max_hp)),
+                "pct": int(round(cur_hp / max_hp * 100)),
+            }
+        if cstats:
+            result["combatStats"] = {
+                "attackDamage": int(round(cstats.get("attackDamage") or 0)),
+                "abilityPower": int(round(cstats.get("abilityPower") or 0)),
+                "armor": int(round(cstats.get("armor") or 0)),
+                "magicResist": int(round(cstats.get("magicResist") or 0)),
+                "moveSpeed": int(round(cstats.get("moveSpeed") or 0)),
+            }
+        frunes = active_player.get("fullRunes") or {}
+        ks = (frunes.get("keystone") or {}).get("displayName")
+        if ks:
+            result["activeRunes"] = {
+                "keystone": ks,
+                "primaryStyle": (frunes.get("primaryRuneTree") or {}).get("displayName"),
+                "secondaryStyle": (frunes.get("secondaryRuneTree") or {}).get("displayName"),
+            }
+    return result
 
 
-def normalize_live_event(raw: dict[str, Any]) -> dict[str, Any]:
-    return {
+def _build_live_player_lookup(all_players: list, my_side: str | None) -> tuple[dict[str, str], dict[str, str]]:
+    """将对局内召唤师名/RiotId 映射成脱敏的『英雄名(我方/敌方)』与阵营，零泄露玩家昵称。"""
+    label_map: dict[str, str] = {}
+    side_map: dict[str, str] = {}
+    for p in all_players or []:
+        champ = (
+            dragon.resolve_champion_zh(p.get("championName"), p.get("rawChampionName"))
+            or p.get("championName")
+            or "未知英雄"
+        )
+        p_team = p.get("team")
+        if my_side in ("ORDER", "CHAOS"):
+            rel = "myTeam" if p_team == my_side else "enemyTeam"
+            rel_zh = "我方" if rel == "myTeam" else "敌方"
+        else:
+            rel = "blue" if p_team == "ORDER" else "red"
+            rel_zh = "蓝方" if p_team == "ORDER" else "红方"
+        label = f"{champ}({rel_zh})"
+        for raw_key in (p.get("summonerName"), p.get("riotId"), p.get("riotIdGameName")):
+            if raw_key and isinstance(raw_key, str):
+                k = raw_key.strip()
+                if k:
+                    label_map[k] = label
+                    label_map[k.lower()] = label
+                    side_map[k] = rel
+                    side_map[k.lower()] = rel
+                base = _base_name(k)
+                if base:
+                    label_map.setdefault(base, label)
+                    side_map.setdefault(base, rel)
+    return label_map, side_map
+
+
+def _safe_entity_label(raw_name: Any, label_map: dict[str, str]) -> str | None:
+    """只返回已映射的英雄标签或地图野怪/防御塔代称，绝不透传原始玩家昵称。"""
+    if not raw_name or not isinstance(raw_name, str):
+        return None
+    s = raw_name.strip()
+    if not s:
+        return None
+    hit = label_map.get(s) or label_map.get(s.lower()) or label_map.get(_base_name(s))
+    if hit:
+        return hit
+    low = s.lower()
+    if low.startswith("turret_"):
+        return "防御塔"
+    if low.startswith(("minion_", "sru_orderminion", "sru_chaosminion")):
+        return "小兵"
+    if "dragon" in low:
+        return "小龙"
+    if "baron" in low:
+        return "男爵"
+    if "herald" in low:
+        return "峡谷先锋"
+    if "horde" in low:
+        return "虚空巢虫"
+    return None
+
+
+def normalize_live_event(
+    raw: dict[str, Any],
+    label_map: dict[str, str] | None = None,
+    side_map: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    label_map = label_map or {}
+    side_map = side_map or {}
+    killer_raw = raw.get("KillerName") or raw.get("Acer")
+    victim_raw = raw.get("VictimName")
+    actor_side = None
+    if isinstance(killer_raw, str) and killer_raw.strip():
+        k = killer_raw.strip()
+        actor_side = side_map.get(k) or side_map.get(k.lower()) or side_map.get(_base_name(k))
+    assisters = [
+        lbl for a in (raw.get("Assisters") or [])
+        if (lbl := _safe_entity_label(a, label_map))
+    ]
+    out: dict[str, Any] = {
         "timeSec": raw.get("EventTime"),
         "timeText": fmt_mmss(raw.get("EventTime")),
         "type": raw.get("EventName") or "unknown",
-        "actor": raw.get("KillerName") or raw.get("Acer"),
-        "target": raw.get("VictimName"),
+        "actor": killer_raw,
+        "target": victim_raw,
+        "actorChampion": _safe_entity_label(killer_raw, label_map),
+        "targetChampion": _safe_entity_label(victim_raw, label_map),
+        "actorSide": actor_side,
         "assistants": [],
+        "assistChampions": assisters,
     }
+    if raw.get("DragonType"):
+        out["dragonType"] = raw.get("DragonType")
+    if raw.get("Stolen") is not None:
+        out["stolen"] = bool(raw.get("Stolen"))
+    return out
 
 
-DRAGON_RESPAWN_SEC = 300  # 小龙死后 5 分钟刷新
-BARON_RESPAWN_SEC = 360  # 男爵死后 6 分钟刷新
-FIRST_DRAGON_AT_SEC = 300  # 首条小龙 5 分钟刷
-FIRST_BARON_AT_SEC = 1500  # 男爵 25 分钟刷
+DRAGON_RESPAWN_SEC = 300   # 元素小龙死后 5 分钟刷新
+ELDER_RESPAWN_SEC = 360    # 龙魂产生后，远古巨龙 6 分钟刷新
+BARON_RESPAWN_SEC = 360    # 男爵死后 6 分钟刷新
+FIRST_DRAGON_AT_SEC = 300  # 首条小龙 05:00
+FIRST_HORDE_AT_SEC = 360   # 虚空巢虫 06:00 首刷（14:00 退场）
+FIRST_HERALD_AT_SEC = 840  # 峡谷先锋 14:00 首刷（20:00 退场）
+FIRST_BARON_AT_SEC = 1500  # 男爵 25:00 首刷
+
+
+def summarize_live_objectives(events: list[dict[str, Any]]) -> dict[str, Any]:
+    """根据全量对局事件统计双方已拿地图资源数（判断是否听牌/龙魂）。"""
+    counts = {
+        "myDragons": 0,
+        "enemyDragons": 0,
+        "elderKills": 0,
+        "myBarons": 0,
+        "enemyBarons": 0,
+        "myHeralds": 0,
+        "enemyHeralds": 0,
+        "myVoidgrubs": 0,
+        "enemyVoidgrubs": 0,
+        "myTurrets": 0,
+        "enemyTurrets": 0,
+    }
+    for ev in events:
+        etype = ev.get("type")
+        side = ev.get("actorSide")
+        is_my = side == "myTeam"
+        is_enemy = side == "enemyTeam"
+        if etype == "DragonKill":
+            if str(ev.get("dragonType") or "").lower() == "elder":
+                counts["elderKills"] += 1
+            elif is_my:
+                counts["myDragons"] += 1
+            elif is_enemy:
+                counts["enemyDragons"] += 1
+        elif etype == "BaronKill":
+            if is_my:
+                counts["myBarons"] += 1
+            elif is_enemy:
+                counts["enemyBarons"] += 1
+        elif etype == "HeraldKill":
+            if is_my:
+                counts["myHeralds"] += 1
+            elif is_enemy:
+                counts["enemyHeralds"] += 1
+        elif etype == "HordeKill":
+            if is_my:
+                counts["myVoidgrubs"] += 1
+            elif is_enemy:
+                counts["enemyVoidgrubs"] += 1
+        elif etype == "TurretKilled":
+            if is_my:
+                counts["myTurrets"] += 1
+            elif is_enemy:
+                counts["enemyTurrets"] += 1
+    counts["dragonSoulClaimed"] = (
+        counts["myDragons"] >= 4 or counts["enemyDragons"] >= 4 or counts["elderKills"] > 0
+    )
+    return counts
 
 
 def objective_timers(game_time: Any, events: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """在代码里算好大小龙/男爵的刷新倒计时，模型直接念，绝不让它自己做算术。"""
+    """基于全量事件在代码里算好小龙/远古龙/巢虫/先锋/男爵刷新倒计时，绝不让模型心算。"""
     try:
         now = float(game_time)
     except (TypeError, ValueError):
         return []
-    timers = []
-    for name, ev_type, first_at, respawn_after in (
-        ("小龙", "DragonKill", FIRST_DRAGON_AT_SEC, DRAGON_RESPAWN_SEC),
-        ("男爵", "BaronKill", FIRST_BARON_AT_SEC, BARON_RESPAWN_SEC),
-    ):
-        kills = [
-            ev.get("timeSec") for ev in events
-            if ev.get("type") == ev_type and ev.get("timeSec") is not None
-        ]
-        spawn_at = (max(kills) + respawn_after) if kills else first_at
+    obj_counts = summarize_live_objectives(events)
+    timers: list[dict[str, Any]] = []
+
+    def _add_timer(name: str, spawn_at: float, last_kill_at: float | None = None) -> None:
         remain = spawn_at - now
-        if remain > 0:
-            timers.append(
-                {
-                    "name": name,
-                    "spawnsInSec": int(remain),
-                    "spawnsInText": fmt_mmss(remain),
-                    "atGameTime": fmt_mmss(spawn_at),
-                }
-            )
-        else:
-            timers.append({"name": name, "spawnsInSec": 0, "spawnsInText": "已刷新/在场", "atGameTime": None})
+        item: dict[str, Any] = {
+            "name": name,
+            "spawnsInSec": max(0, int(round(remain))),
+            "spawnsInText": fmt_mmss(remain) if remain > 0 else "已刷新/在场",
+            "atGameTime": fmt_mmss(spawn_at) if remain > 0 else None,
+        }
+        if last_kill_at is not None:
+            item["lastKilledSec"] = int(last_kill_at)
+        timers.append(item)
+
+    # 1) 小龙 / 远古巨龙（任一方满 4 龙或已杀过远古龙 → 下条按 360 秒刷远古巨龙）
+    dragon_kills = [
+        ev.get("timeSec") for ev in events
+        if ev.get("type") == "DragonKill" and ev.get("timeSec") is not None
+    ]
+    is_elder = obj_counts["dragonSoulClaimed"]
+    dragon_name = "远古巨龙" if is_elder else "小龙"
+    dragon_respawn = ELDER_RESPAWN_SEC if is_elder else DRAGON_RESPAWN_SEC
+    last_drake = max(dragon_kills) if dragon_kills else None
+    _add_timer(dragon_name, (last_drake + dragon_respawn) if last_drake is not None else FIRST_DRAGON_AT_SEC, last_drake)
+
+    # 2) 虚空巢虫（13:45 前有效）
+    if now < 825:
+        horde_kills = [
+            ev.get("timeSec") for ev in events
+            if ev.get("type") == "HordeKill" and ev.get("timeSec") is not None
+        ]
+        if not horde_kills:
+            _add_timer("虚空巢虫", FIRST_HORDE_AT_SEC)
+
+    # 3) 峡谷先锋（14:00 首刷，19:45 退场，单次）
+    if 600 <= now < 1185:
+        herald_kills = [
+            ev.get("timeSec") for ev in events
+            if ev.get("type") == "HeraldKill" and ev.get("timeSec") is not None
+        ]
+        if not herald_kills:
+            _add_timer("峡谷先锋", FIRST_HERALD_AT_SEC)
+
+    # 4) 男爵（25:00 首刷，死后 6 分钟刷）
+    baron_kills = [
+        ev.get("timeSec") for ev in events
+        if ev.get("type") == "BaronKill" and ev.get("timeSec") is not None
+    ]
+    last_baron = max(baron_kills) if baron_kills else None
+    _add_timer("男爵", (last_baron + BARON_RESPAWN_SEC) if last_baron is not None else FIRST_BARON_AT_SEC, last_baron)
     return timers
 
 
@@ -491,16 +855,28 @@ def _base_name(name: str | None) -> str:
 
 def find_local_player(all_players: list, active_player: dict[str, Any]) -> dict[str, Any] | None:
     """在 allPlayers 里找到玩家本人。新旧版客户端字段格式不一致，多种方式匹配。"""
-    active_names = {active_player.get("summonerName"), active_player.get("riotId")}
+    active_names = {
+        active_player.get("summonerName"),
+        active_player.get("riotId"),
+        active_player.get("riotIdGameName"),
+    }
     active_names.discard(None)
-    # 1) 精确匹配 riotId / summonerName
+    # 1) 精确匹配 riotId / summonerName / riotIdGameName
     for player in all_players:
-        if player.get("riotId") in active_names or player.get("summonerName") in active_names:
+        if (
+            player.get("riotId") in active_names
+            or player.get("summonerName") in active_names
+            or player.get("riotIdGameName") in active_names
+        ):
             return player
     # 2) 去掉 #TAG 后模糊匹配
     active_bases = {_base_name(name) for name in active_names if _base_name(name)}
     for player in all_players:
-        bases = {_base_name(player.get("riotId")), _base_name(player.get("summonerName"))}
+        bases = {
+            _base_name(player.get("riotId")),
+            _base_name(player.get("summonerName")),
+            _base_name(player.get("riotIdGameName")),
+        }
         if active_bases & bases:
             return player
     return None
@@ -518,14 +894,18 @@ def normalize_live_game(raw: dict[str, Any]) -> dict[str, Any]:
             return "unknown"
         return "myTeam" if side_code == my_side else "enemyTeam"
 
+    label_map, side_map = _build_live_player_lookup(all_players, my_side)
     blue = [normalize_live_player(player) for player in all_players if player.get("team") == "ORDER"]
     red = [normalize_live_player(player) for player in all_players if player.get("team") == "CHAOS"]
-    events = ((raw.get("events") or {}).get("Events")) or []
+    raw_events = ((raw.get("events") or {}).get("Events")) or []
+    all_events = [normalize_live_event(event, label_map, side_map) for event in raw_events]
+    game_time = game_data.get("gameTime")
+
     local_normalized = normalize_live_player(local_player or {}, active_player)
     local_normalized["side"] = {"ORDER": "blue", "CHAOS": "red"}.get(my_side)
     return {
-        "gameTimeSec": game_data.get("gameTime"),
-        "gameTimeText": fmt_mmss(game_data.get("gameTime")),
+        "gameTimeSec": game_time,
+        "gameTimeText": fmt_mmss(game_time),
         "map": game_data.get("mapName"),
         "gameMode": game_data.get("gameMode"),
         "localPlayer": local_normalized,
@@ -539,14 +919,24 @@ def normalize_live_game(raw: dict[str, Any]) -> dict[str, Any]:
             "herald": None,
             "turrets": [],
         },
-        "events": [normalize_live_event(event) for event in events[-30:]],
+        "objectivesSummary": summarize_live_objectives(all_events),
+        "objectiveTimers": objective_timers(game_time, all_events),
+        "events": all_events[-30:],
     }
 
 
 def get_live_game_state() -> dict[str, Any]:
+    ctx = get_client_context()
     ok_phase, raw_phase, _ = lcu_get("/lol-gameflow/v1/gameflow-phase")
-    ok, data, error = live_get("/liveclientdata/allgamedata")  # 只请求一次实时接口
-    state = empty_state(stable_phase(raw_phase) if ok_phase else "unknown", live_ok=ok)
+    phase_guess = stable_phase(raw_phase) if ok_phase else "unknown"
+    # 客户端在跑且处于对局/加载阶段时做 2 次检查防瞬断；客户端未开或在大厅时单次快速探测
+    in_active_flow = bool(ctx.get("running")) and phase_guess in ("in_game", "loading", "unknown")
+    ok, data, error = live_get(
+        "/liveclientdata/allgamedata",
+        timeout=1.2 if in_active_flow else 0.4,
+        retries=2 if in_active_flow else 1,
+    )
+    state = empty_state(phase_guess, live_ok=ok)
     if ok and isinstance(data, dict):
         state["phase"] = "in_game"
         state["source"]["client"] = "mixed"
@@ -554,6 +944,27 @@ def get_live_game_state() -> dict[str, Any]:
     else:
         state["unavailableReason"] = error or "live_client_data_api_unavailable"
     return state
+
+
+def _most_fed(players: list[dict[str, Any]]) -> dict[str, Any] | None:
+    if not players:
+        return None
+    best = max(
+        players,
+        key=lambda p: (
+            int(((p.get("economy") or {}).get("itemsGold")) or 0),
+            int(((p.get("score") or {}).get("kills")) or 0),
+            int(p.get("level") or 0),
+        ),
+    )
+    sc = best.get("score") or {}
+    return {
+        "championName": best.get("championName"),
+        "positionZh": best.get("positionZh"),
+        "level": best.get("level"),
+        "kda": f"{sc.get('kills', 0)}/{sc.get('deaths', 0)}/{sc.get('assists', 0)}",
+        "itemsGold": (best.get("economy") or {}).get("itemsGold", 0),
+    }
 
 
 def get_live_game_summary() -> dict[str, Any]:
@@ -564,24 +975,76 @@ def get_live_game_summary() -> dict[str, Any]:
 
     local_player = live_game["localPlayer"]
     teams = []
+    my_players: list[dict[str, Any]] = []
+    enemy_players: list[dict[str, Any]] = []
     for team in live_game.get("teams") or []:
+        rel = team.get("relation")
+        raw_players = team.get("players") or []
+        if rel == "myTeam":
+            my_players = raw_players
+        elif rel == "enemyTeam":
+            enemy_players = raw_players
         teams.append(
             {
                 "side": team.get("side"),
-                "relation": team.get("relation"),  # myTeam=我方 / enemyTeam=敌方
+                "relation": rel,  # myTeam=我方 / enemyTeam=敌方
                 "players": [
                     {
                         "championName": player.get("championName"),
                         "level": player.get("level"),
                         "position": player.get("position"),
+                        "positionZh": player.get("positionZh"),
+                        "isDead": player.get("isDead"),
+                        "respawnTimerSec": player.get("respawnTimerSec"),
                         "score": player.get("score"),
-                        "items": player.get("items"),
+                        "itemsGold": (player.get("economy") or {}).get("itemsGold", 0),
+                        "items": [
+                            {"itemId": it.get("itemId"), "name": it.get("name"), "slot": it.get("slot")}
+                            for it in (player.get("items") or [])
+                        ],
                         "summonerSpells": player.get("summonerSpells"),
                     }
-                    for player in team.get("players") or []
+                    for player in raw_players
                 ],
             }
         )
+
+    my_items_gold = sum(int(((p.get("economy") or {}).get("itemsGold")) or 0) for p in my_players)
+    enemy_items_gold = sum(int(((p.get("economy") or {}).get("itemsGold")) or 0) for p in enemy_players)
+    alive_count = {
+        "myTeam": sum(1 for p in my_players if not p.get("isDead")),
+        "enemyTeam": sum(1 for p in enemy_players if not p.get("isDead")),
+    }
+    economy_summary = {
+        "myTeamItemsGold": my_items_gold,
+        "enemyTeamItemsGold": enemy_items_gold,
+        "teamItemsGoldDiff": my_items_gold - enemy_items_gold,
+        "mostFedEnemy": _most_fed(enemy_players),
+        "mostFedAlly": _most_fed(my_players),
+    }
+
+    local_summary: dict[str, Any] = {
+        "championName": local_player.get("championName"),
+        "side": local_player.get("side"),
+        "level": local_player.get("level"),
+        "position": local_player.get("position"),
+        "positionZh": local_player.get("positionZh"),
+        "isDead": local_player.get("isDead"),
+        "respawnTimerSec": local_player.get("respawnTimerSec"),
+        "score": local_player.get("score"),
+        "economy": local_player.get("economy"),
+        "items": [
+            {"itemId": it.get("itemId"), "name": it.get("name"), "slot": it.get("slot")}
+            for it in (local_player.get("items") or [])
+        ],
+        "summonerSpells": local_player.get("summonerSpells"),
+    }
+    if local_player.get("health"):
+        local_summary["health"] = local_player["health"]
+    if local_player.get("combatStats"):
+        local_summary["combatStats"] = local_player["combatStats"]
+    if local_player.get("activeRunes"):
+        local_summary["activeRunes"] = local_player["activeRunes"]
 
     return {
         "schemaVersion": state["schemaVersion"],
@@ -591,40 +1054,67 @@ def get_live_game_summary() -> dict[str, Any]:
         "liveGame": {
             "gameTimeSec": live_game.get("gameTimeSec"),
             "gameTimeText": live_game.get("gameTimeText"),
-            "objectiveTimers": objective_timers(
-                live_game.get("gameTimeSec"), live_game.get("events") or []
-            ),
+            "aliveCount": alive_count,
+            "economySummary": economy_summary,
+            "objectivesSummary": live_game.get("objectivesSummary"),
+            "objectiveTimers": live_game.get("objectiveTimers") or [],
             "gameMode": live_game.get("gameMode"),
             "map": live_game.get("map"),
-            "localPlayer": {
-                "championName": local_player.get("championName"),
-                "side": local_player.get("side"),
-                "level": local_player.get("level"),
-                "position": local_player.get("position"),
-                "score": local_player.get("score"),
-                "economy": local_player.get("economy"),
-                "items": local_player.get("items"),
-                "summonerSpells": local_player.get("summonerSpells"),
-            },
+            "localPlayer": local_summary,
             "teams": teams,
-            "recentEvents": live_game.get("events", [])[-8:],
+            "recentEvents": live_game.get("events", [])[-10:],
         },
     }
+
+
+def _find_match_participant(raw: dict[str, Any], my_puuid: str | None, my_summoner_id: int | None) -> dict[str, Any]:
+    participants = raw.get("participants") or []
+    if not participants:
+        return {}
+    if len(participants) == 1:
+        return participants[0]
+    identities = raw.get("participantIdentities") or []
+    target_pid = None
+    for ident in identities:
+        player = ident.get("player") or {}
+        if my_puuid and player.get("puuid") == my_puuid:
+            target_pid = ident.get("participantId")
+            break
+        if my_summoner_id and player.get("summonerId") == my_summoner_id:
+            target_pid = ident.get("participantId")
+            break
+    if target_pid is not None:
+        for p in participants:
+            if p.get("participantId") == target_pid:
+                return p
+    if my_puuid:
+        for p in participants:
+            if p.get("puuid") == my_puuid:
+                return p
+    return participants[0]
 
 
 def normalize_match(raw: dict[str, Any], local_participant: dict[str, Any] | None = None) -> dict[str, Any]:
     participant = local_participant or ((raw.get("participants") or [{}])[0])
     stats = participant.get("stats") or {}
     win = stats.get("win")
+    duration = raw.get("gameDuration")
     items = [stats.get(f"item{i}") for i in range(7)]
     perks = [stats.get(f"perk{i}") for i in range(6)]
+    cid = participant.get("championId")
+    if isinstance(duration, (int, float)) and duration < 300:
+        res = "remake"
+    else:
+        res = "win" if win is True else "loss" if win is False else "unknown"
     return {
         "gameId": int(raw.get("gameId") or 0),
         "queueId": raw.get("queueId"),
         "gameMode": raw.get("gameMode"),
-        "gameDurationSec": raw.get("gameDuration"),
-        "championId": participant.get("championId"),
-        "result": "win" if win is True else "loss" if win is False else "unknown",
+        "gameDurationSec": duration,
+        "durationText": fmt_mmss(duration),
+        "championId": cid,
+        "championName": _champ_zh(cid),
+        "result": res,
         "score": {
             "kills": stats.get("kills"),
             "deaths": stats.get("deaths"),
@@ -643,7 +1133,9 @@ def normalize_match(raw: dict[str, Any], local_participant: dict[str, Any] | Non
             "toTurrets": stats.get("damageDealtToTurrets"),
         },
         "items": [int(item) for item in items if item],
+        "itemsZh": _items_zh(stats),
         "spells": [spell for spell in [participant.get("spell1Id"), participant.get("spell2Id")] if spell],
+        "spellsZh": [s for s in (dragon.spell_name(participant.get("spell1Id")), dragon.spell_name(participant.get("spell2Id"))) if s],
         "perks": {
             "primaryStyle": stats.get("perkPrimaryStyle"),
             "subStyle": stats.get("perkSubStyle"),
@@ -655,60 +1147,27 @@ def normalize_match(raw: dict[str, Any], local_participant: dict[str, Any] | Non
 def get_recent_match(limit: int = 5) -> dict[str, Any]:
     ok_phase, raw_phase, _ = lcu_get("/lol-gameflow/v1/gameflow-phase")
     state = empty_state(stable_phase(raw_phase) if ok_phase else "unknown")
+    ok_me, me, _ = lcu_get("/lol-summoner/v1/current-summoner")
+    my_puuid = me.get("puuid") if (ok_me and isinstance(me, dict)) else None
+    my_sum_id = int(me.get("summonerId") or 0) if (ok_me and isinstance(me, dict)) else None
     ok, data, error = lcu_get("/lol-match-history/v1/products/lol/current-summoner/matches")
     if not ok or not isinstance(data, dict):
         state["unavailableReason"] = error or "match_history_unavailable"
         return state
     games = (((data.get("games") or {}).get("games")) or [])[: max(1, min(limit, 20))]
-    state["recentMatches"] = [normalize_match(game) for game in games]
+    state["recentMatches"] = [
+        normalize_match(game, _find_match_participant(game, my_puuid, my_sum_id))
+        for game in games
+    ]
     return state
-
-
-POSITION_ZH = {
-    "TOP": "上单", "JUNGLE": "打野", "MIDDLE": "中单", "MID": "中单",
-    "BOTTOM": "下路", "BOT": "下路", "UTILITY": "辅助", "SUPPORT": "辅助", "": "未知",
-}
 
 
 # ---------- 赛后报告 ----------
 
-_LCU_NAMES: dict[str, dict[int, str]] = {}
-
-
-def _lcu_names(kind: str) -> dict[int, str]:
-    """英雄/装备中文名，取本机客户端自带数据（离线、与客户端版本一致）。"""
-    if kind not in _LCU_NAMES:
-        path = {"champ": "/lol-game-data/assets/v1/champion-summary.json",
-                "item": "/lol-game-data/assets/v1/items.json"}[kind]
-        ok, data, _ = lcu_get(path)
-        _LCU_NAMES[kind] = {int(x["id"]): x["name"] for x in data} if ok and isinstance(data, list) else {}
-    return _LCU_NAMES[kind]
-
-
-def _champ_zh(cid: Any) -> str:
-    try:
-        return _lcu_names("champ").get(int(cid)) or dragon.champion_name(cid) or str(cid)
-    except (TypeError, ValueError):
-        return str(cid)
-
-
-def _items_zh(stats: dict[str, Any]) -> list[str]:
-    names = _lcu_names("item")
-    out = []
-    for i in range(6):  # item6 是饰品眼，不算出装
-        iid = stats.get(f"item{i}")
-        if iid:
-            out.append(names.get(int(iid)) or dragon.item_name(iid) or str(iid))
-    return out
-
-
-SMITE_SPELL_ID = 11
-
-
 def _position_of(p: dict[str, Any]) -> str:
     """分路：时间线 lane 优先；短局 lane 常为 NONE，带惩戒的认作打野。"""
     lane = (p.get("timeline") or {}).get("lane") or ""
-    if lane in POSITION_ZH and lane:
+    if lane in POSITION_ZH and lane and lane != "NONE":
         return lane
     if SMITE_SPELL_ID in (p.get("spell1Id"), p.get("spell2Id")):
         return "JUNGLE"
@@ -869,8 +1328,8 @@ def get_last_game_report() -> dict[str, Any]:
 
 
 def get_ingame_lineup() -> dict[str, Any]:
-    """国服对局中通过 LCU 读双方阵容（2999 实时接口国服不可用时的替代方案）。
-    拿不到实时 KDA/经济，但能拿到双方十个英雄、位置、召唤师技能。"""
+    """对局加载阶段（loading）或 2999 实时接口暂未就绪时，通过 LCU 读取双方十人阵容兜底。
+    正常对局中 127.0.0.1:2999 实时接口已重新开放，应优先使用 get_live_game_summary。"""
     ok_phase, raw_phase, _ = lcu_get("/lol-gameflow/v1/gameflow-phase")
     phase = stable_phase(raw_phase) if ok_phase else "unknown"
     ok, session, error = lcu_get("/lol-gameflow/v1/session")
@@ -887,8 +1346,9 @@ def get_ingame_lineup() -> dict[str, Any]:
         out = []
         for p in players or []:
             spell1, spell2 = spells_by_puuid.get(p.get("puuid"), (None, None))
+            cid = p.get("championId")
             out.append({
-                "champion": dragon.champion_name(p.get("championId")) or p.get("championId"),
+                "champion": _champ_zh(cid) or cid,
                 "position": POSITION_ZH.get((p.get("selectedPosition") or "").upper(),
                                             p.get("selectedPosition") or "未知"),
                 "summonerSpells": [s for s in (dragon.spell_name(spell1),
@@ -904,7 +1364,7 @@ def get_ingame_lineup() -> dict[str, Any]:
 
     ally_raw = team_one if my_team_is_one else (game_data.get("teamTwo") or [])
     enemy_raw = (game_data.get("teamTwo") or []) if my_team_is_one else team_one
-    my_champ = next((dragon.champion_name(p.get("championId"))
+    my_champ = next((_champ_zh(p.get("championId"))
                      for p in ally_raw if p.get("puuid") == my_puuid), None)
 
     return {
@@ -912,8 +1372,8 @@ def get_ingame_lineup() -> dict[str, Any]:
         "collectedAt": now_iso(),
         "phase": phase,
         "patchVersion": dragon.version(),
-        "note": "国服对局：只有双方英雄阵容和位置，没有实时KDA/经济/血量。"
-                "实时战况请让玩家口述，你结合阵容给建议。",
+        "note": "当前处于加载阶段或 2999 实时端口尚未就绪，暂时只有双方英雄阵容和位置，未读到实时KDA/经济。"
+                "进入对局后 2999 实时接口会提供完整实时数据；若此刻玩家提问实时战况，请让玩家一句话口述，结合阵容给建议。",
         "gameMode": game_data.get("queue", {}).get("gameMode") if isinstance(
             game_data.get("queue"), dict) else None,
         "myChampion": my_champ,
@@ -1031,19 +1491,19 @@ TOOLS = [
     },
     {
         "name": "get_champion_select",
-        "description": "读取并整理当前选人阶段数据。未处于选人时返回 unavailableReason。",
+        "description": "读取并整理当前选人阶段数据（含双方中文英雄名、禁用列表、分路、召唤师技能、当前符文页及阵容体检提醒）。未处于选人时返回 unavailableReason。",
         "inputSchema": {"type": "object", "additionalProperties": False, "properties": {}},
         "annotations": READ_ONLY_ANNOTATIONS,
     },
     {
         "name": "get_live_game_state",
-        "description": "读取并整理 Live Client Data API 的游戏内实时数据。未进游戏时返回 unavailableReason。",
+        "description": "读取并整理 Live Client Data API (127.0.0.1:2999，现已重新开放) 的完整游戏内实时数据。未进游戏时返回 unavailableReason。",
         "inputSchema": {"type": "object", "additionalProperties": False, "properties": {}},
         "annotations": READ_ONLY_ANNOTATIONS,
     },
     {
         "name": "get_live_game_summary",
-        "description": "Fresh read of the current in-game LOL summary. Call again for every user request; do not reuse an earlier result. Returns collectedAt so stale data can be detected. Read-only, no account names or auth data.",
+        "description": "读取当前对局最新实时摘要（127.0.0.1:2999 实时接口已重新开放，对局中优先调用本工具）。返回游戏时间、双方存活人数与复活倒计时、10人实时KDA/等级/装备及双方装备经济差、对面最肥威胁、玩家兜里未花金币与血量、大小龙/远古龙/巢虫/先锋/男爵倒计时及带英雄归属的最近事件。每次回答都必须取最新数据，绝不复用旧结果。",
         "inputSchema": {
             "type": "object",
             "additionalProperties": False,
@@ -1058,7 +1518,7 @@ TOOLS = [
     },
     {
         "name": "refresh_live_game_summary",
-        "description": "Force a fresh read of the current LOL Live Client Data API now. Use this when the user asks for latest/current/now game advice. Never answer from a previous tool result.",
+        "description": "强制立即重读 127.0.0.1:2999 实时战局摘要，获取当下最新 KDA、经济差、存活状态和资源刷新倒计时，绝不使用历史结果。",
         "inputSchema": {
             "type": "object",
             "additionalProperties": False,
@@ -1073,7 +1533,7 @@ TOOLS = [
     },
     {
         "name": "get_recent_match",
-        "description": "读取最近战绩并输出稳定摘要。",
+        "description": "读取当前玩家最近战绩列表（精确匹配本人数据，含中文英雄名和中文出装）。",
         "inputSchema": {
             "type": "object",
             "additionalProperties": False,
@@ -1123,7 +1583,7 @@ TOOLS = [
     },
     {
         "name": "get_ingame_lineup",
-        "description": "国服对局中读取双方十个英雄的真实阵容、位置和召唤师技能（中文）。国服拿不到实时KDA/经济/血量，这些实时战况要让玩家口述。玩家在游戏中提问时优先用这个，据此给对线、团战、出装、抓人建议。",
+        "description": "仅在游戏加载阶段（loading）或 2999 实时接口暂未响应时，通过 LCU 读取双方十人阵容、分路和召唤师技能（中文）作为兜底。正常对局中 2999 实时接口已开放，请优先使用 get_live_game_summary 获取实时战局。",
         "inputSchema": {"type": "object", "additionalProperties": False, "properties": {}},
         "annotations": READ_ONLY_ANNOTATIONS,
     },

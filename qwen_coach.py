@@ -1,14 +1,15 @@
 """千问（阿里云百炼 Qwen-Omni Realtime）版语音教练。
 
-复用 VoiceCoach 的全部逻辑（热键、取数、主动提醒、赛后复盘、工具调用），
+复用 VoiceCoach 的全部逻辑（热键、按下预取 2999 实时数据、主动提醒、选人体检、赛后复盘、工具调用），
 只替换和 OpenAI 不同的地方：
 - 地址/鉴权：百炼 WebSocket，Authorization: Bearer <DashScope API Key>，国内直连不走代理
 - 音频：上行 16kHz PCM（麦克风直接按 16k 采），下行 24kHz PCM（与播放器一致）
 - 工具：嵌套格式 {"type":"function","function":{...}}
-- 最新战局：通过 session.update 改写 instructions 注入（千问文档未写 message 文本条目）
+- 最新战局：通过 session.update 改写 instructions 注入（整段替换，天然只有一份最新数据）
 """
 from __future__ import annotations
 
+import asyncio
 import json
 from datetime import datetime
 
@@ -98,18 +99,18 @@ class QwenCoach(VoiceCoach):
         """最新战局写进 instructions（每次整段替换，天然只有一份最新数据）。"""
         try:
             if state is None:
-                import asyncio
                 state = await asyncio.to_thread(self._fetch_context)
-            stamp = self._format_game_time(state)
-            if state.get("myTeam") is not None:
-                stamp = "对局中·仅阵容"
-            if state.get("lastGame"):
-                lg = state["lastGame"]
-                stamp = f"赛后·上一局于 {lg.get('endedAt')} 结束（{lg.get('endedMinutesAgo')} 分钟前）"
+            stamp = vc.format_state_stamp(state)
+            note = ""
+            if state and state.get("myTeam") is not None and not state.get("liveGame"):
+                note = (
+                    "\n注意：当前处于游戏加载或 2999 端口尚未就绪的过渡状态，暂时只有双方英雄阵容；"
+                    "若需实时战况请让玩家一句话口述，绝不编造具体数字。"
+                )
             self._state_text = (
                 f"[系统注入·最新战局数据｜采集于 {datetime.now().strftime('%H:%M:%S')}（此刻，0秒前）"
-                f"｜{stamp}｜版本 {dragon.version() or '未知'}]\n"
-                + json.dumps(state, ensure_ascii=False)
+                f"｜{stamp}｜版本 {dragon.version() or '未知'}]{note}\n"
+                + json.dumps(state, ensure_ascii=False, separators=(",", ":"))
             )
             await self._send({"type": "session.update",
                               "session": {"instructions": self._full_instructions()}})
@@ -117,9 +118,12 @@ class QwenCoach(VoiceCoach):
             self.log(f"（同步战局数据失败: {exc}）")
 
     async def _speak_proactively(self, prompt: str, state: dict | None = None) -> None:
-        """千问没有文本消息条目：把这次要主动说的话写进 instructions 末尾再触发回答。"""
+        """千问没有文本消息条目：临时拼进 instructions 触发回答，触发后立即恢复干净底座防残留污染。"""
         await self._inject_fresh_state(state)
-        await self._send({"type": "session.update", "session": {
-            "instructions": self._full_instructions()
-            + f"\n\n[系统主动提醒，非玩家提问，现在就直接开口说] {prompt}"}})
+        proactive_inst = (
+            self._full_instructions()
+            + f"\n\n[系统主动提醒，非玩家提问，现在就直接开口说] {prompt}"
+        )
+        await self._send({"type": "session.update", "session": {"instructions": proactive_inst}})
         await self._send({"type": "response.create"})
+        await self._send({"type": "session.update", "session": {"instructions": self._full_instructions()}})
