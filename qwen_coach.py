@@ -58,6 +58,8 @@ class QwenCoach(VoiceCoach):
         self.workspace = (workspace or "").strip()
         self.model = MODEL_NEW if self.workspace else MODEL_OLD
         self._state_text = ""
+        self._last_sent_instructions = ""
+        self._proactive_dirty = False
 
     def _ws_url(self) -> str:
         if self.workspace:
@@ -75,6 +77,8 @@ class QwenCoach(VoiceCoach):
 
     async def _configure_session(self) -> None:
         self._state_text = ""
+        self._last_sent_instructions = self.instructions
+        self._proactive_dirty = False
         self.log(f"（模型 {self.model}）")
         await self._send({
             "type": "session.update",
@@ -95,35 +99,46 @@ class QwenCoach(VoiceCoach):
             },
         })
 
-    async def _inject_fresh_state(self, state: dict | None = None) -> None:
-        """最新战局写进 instructions（每次整段替换，天然只有一份最新数据）。"""
+    def _build_state_block(self, state: dict | None, *, slim_proactive: bool = False) -> str:
+        compact_body = vc.compact_state_for_llm(state, slim_proactive=slim_proactive)
+        stamp = vc.format_state_stamp(state)
+        return f"[战局快照｜{datetime.now().strftime('%H:%M:%S')}｜{stamp}]\n{compact_body}"
+
+    async def _inject_fresh_state(self, state: dict | None = None, *, slim_proactive: bool = False) -> None:
+        """最新压缩战局写进 instructions（内容未变时跳过冗余 session.update）。"""
         try:
             if state is None:
                 state = await asyncio.to_thread(self._fetch_context)
-            stamp = vc.format_state_stamp(state)
-            note = ""
-            if state and state.get("myTeam") is not None and not state.get("liveGame"):
-                note = (
-                    "\n注意：当前处于游戏加载或 2999 端口尚未就绪的过渡状态，暂时只有双方英雄阵容；"
-                    "若需实时战况请让玩家一句话口述，绝不编造具体数字。"
-                )
-            self._state_text = (
-                f"[系统注入·最新战局数据｜采集于 {datetime.now().strftime('%H:%M:%S')}（此刻，0秒前）"
-                f"｜{stamp}｜版本 {dragon.version() or '未知'}]{note}\n"
-                + json.dumps(state, ensure_ascii=False, separators=(",", ":"))
-            )
-            await self._send({"type": "session.update",
-                              "session": {"instructions": self._full_instructions()}})
+            self._state_text = self._build_state_block(state, slim_proactive=slim_proactive)
+            full_inst = self._full_instructions()
+            self._proactive_dirty = False
+            if full_inst != self._last_sent_instructions:
+                self._last_sent_instructions = full_inst
+                await self._send({"type": "session.update", "session": {"instructions": full_inst}})
         except Exception as exc:
             self.log(f"（同步战局数据失败: {exc}）")
 
-    async def _speak_proactively(self, prompt: str, state: dict | None = None) -> None:
-        """千问没有文本消息条目：临时拼进 instructions 触发回答，触发后立即恢复干净底座防残留污染。"""
-        await self._inject_fresh_state(state)
+    async def _speak_proactively(self, prompt: str, state: dict | None = None, *, slim: bool = True) -> None:
+        """千问单次 session.update 合并注入快照与主动提醒，等 response.done 后再静默还原干净底座（省掉 2/3 重复更新流量）。"""
+        try:
+            if state is None:
+                state = await asyncio.to_thread(self._fetch_context)
+            self._state_text = self._build_state_block(state, slim_proactive=slim)
+        except Exception:
+            pass
         proactive_inst = (
             self._full_instructions()
-            + f"\n\n[系统主动提醒，非玩家提问，现在就直接开口说] {prompt}"
+            + f"\n\n[系统主动提醒，非玩家提问，现在不调工具直接开口用两句话以内说] {prompt}"
         )
+        self._last_sent_instructions = proactive_inst
+        self._proactive_dirty = True
         await self._send({"type": "session.update", "session": {"instructions": proactive_inst}})
         await self._send({"type": "response.create"})
-        await self._send({"type": "session.update", "session": {"instructions": self._full_instructions()}})
+
+    async def _on_response_done(self, event: dict) -> None:
+        await super()._on_response_done(event)
+        if self._proactive_dirty:
+            self._proactive_dirty = False
+            clean_inst = self._full_instructions()
+            self._last_sent_instructions = clean_inst
+            await self._send({"type": "session.update", "session": {"instructions": clean_inst}})

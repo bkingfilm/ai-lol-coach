@@ -1,5 +1,9 @@
 config.json
+**/config.json
 openai_key.txt
+**/openai_key.txt
+*key*.txt
+*secret*
 .env
 .env.*
 *.pem
@@ -8,6 +12,7 @@ openai_key.txt
 *.bak*
 *.exe
 *.zip
+docs/chatgpt-mcp-connect.md
 __pycache__/
 *.py[cod]
 .venv/

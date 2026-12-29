@@ -13,7 +13,7 @@ import urllib.request
 from datetime import datetime, timezone
 from typing import Any
 
-from . import dragon
+from . import dragon, meta_sync
 
 
 SCHEMA_VERSION = "0.1.0"
@@ -454,12 +454,31 @@ def normalize_champ_select(raw: dict[str, Any]) -> dict[str, Any]:
     timer = raw.get("timer") or {}
     my_team = [normalize_champ_select_player(player, local_cell_id) for player in raw.get("myTeam") or []]
     their_team = [normalize_champ_select_player(player, local_cell_id) for player in raw.get("theirTeam") or []]
+    my_turn_action = next(
+        (
+            a["type"]
+            for a in actions
+            if a.get("actorCellId") == local_cell_id and a.get("isInProgress") and not a.get("completed")
+        ),
+        None,
+    )
+    me_entry = next((p for p in my_team if p.get("isLocalPlayer")), None)
+    my_pos = (me_entry or {}).get("positionZh")
+    opp_champ = None
+    if my_pos and my_pos != "未知":
+        opp_champ = next(
+            (p.get("championName") for p in their_team if p.get("positionZh") == my_pos and p.get("championName")),
+            None,
+        )
     return {
         "timer": {
             "phase": timer.get("phase"),
             "adjustedTimeLeftMs": timer.get("adjustedTimeLeftInPhase"),
         },
         "localPlayerCellId": local_cell_id,
+        "myTurnAction": my_turn_action,
+        "myPositionZh": my_pos,
+        "laneOpponentChampion": opp_champ,
         "myTeam": my_team,
         "theirTeam": their_team,
         "bans": {
@@ -517,6 +536,9 @@ def get_champion_select() -> dict[str, Any]:
             state["champSelect"]["myRunes"] = get_my_runes()  # 玩家当前选的符文
         except Exception:
             pass
+        patch_hits = meta_sync.match_patch_notes_for_state(state)
+        if patch_hits:
+            state["champSelect"]["activePatchChanges"] = patch_hits
     else:
         state["unavailableReason"] = error or "not_in_champion_select"
     return state
@@ -620,6 +642,26 @@ def normalize_live_player(raw: dict[str, Any], active_player: dict[str, Any] | N
                 "magicResist": int(round(cstats.get("magicResist") or 0)),
                 "moveSpeed": int(round(cstats.get("moveSpeed") or 0)),
             }
+            rmax = cstats.get("resourceMax")
+            rval = cstats.get("resourceValue")
+            rtype = str(cstats.get("resourceType") or "").upper()
+            if isinstance(rmax, (int, float)) and rmax > 0 and isinstance(rval, (int, float)):
+                result["resource"] = {
+                    "type": rtype or "RESOURCE",
+                    "current": int(round(rval)),
+                    "max": int(round(rmax)),
+                    "pct": int(round(rval / rmax * 100)),
+                }
+        raw_abilities = active_player.get("abilities")
+        if isinstance(raw_abilities, dict):
+            ab_levels: dict[str, Any] = {}
+            for sk in ("Q", "W", "E", "R"):
+                sk_obj = raw_abilities.get(sk)
+                if isinstance(sk_obj, dict) and isinstance(sk_obj.get("abilityLevel"), (int, float)):
+                    ab_levels[sk] = int(sk_obj["abilityLevel"])
+            if ab_levels:
+                ab_levels["ultLearned"] = int(ab_levels.get("R") or 0) > 0
+                result["abilities"] = ab_levels
         frunes = active_player.get("fullRunes") or {}
         ks = (frunes.get("keystone") or {}).get("displayName")
         if ks:
@@ -628,6 +670,9 @@ def normalize_live_player(raw: dict[str, Any], active_player: dict[str, Any] | N
                 "primaryStyle": (frunes.get("primaryRuneTree") or {}).get("displayName"),
                 "secondaryStyle": (frunes.get("secondaryRuneTree") or {}).get("displayName"),
             }
+    trinket = next((it.get("name") for it in items if it.get("slot") == 6 and it.get("name")), None)
+    has_pink = any(it.get("itemId") == 2055 for it in items)
+    result["visionGear"] = {"trinket": trinket, "hasControlWard": has_pink}
     return result
 
 
@@ -690,10 +735,74 @@ def _safe_entity_label(raw_name: Any, label_map: dict[str, str]) -> str | None:
     return None
 
 
+TERRAIN_ZH = {
+    "Default": "标准峡谷",
+    "Infernal": "炼狱峡谷",
+    "Mountain": "山脉峡谷",
+    "Ocean": "海洋峡谷",
+    "Cloud": "云端峡谷",
+    "Hextech": "海克斯峡谷",
+    "Chemtech": "炼金科技峡谷",
+}
+
+
+def _parse_structure_id(raw_id: Any, my_side: str | None) -> dict[str, str] | None:
+    """解析 2999 事件里的防御塔/水晶编号（如 Turret_T1_L_03_A / Turret_T2_C_05_A / Barracks_T1_C1）。
+    T1/T100 属于蓝方(ORDER)，T2/T200 属于红方(CHAOS)；建筑被毁意味着对方阵营拿下了这座建筑（即使小兵补刀也绝不漏计）。
+    """
+    if not raw_id or not isinstance(raw_id, str):
+        return None
+    s = raw_id.strip()
+    if not s:
+        return None
+    up = s.upper()
+    owner_team = None
+    if "_T1_" in up or "_T100_" in up or "ORDER" in up:
+        owner_team = "ORDER"
+    elif "_T2_" in up or "_T200_" in up or "CHAOS" in up:
+        owner_team = "CHAOS"
+
+    lane = None
+    if re.search(r"_(?:L|L1)(?:_|$)", up):
+        lane = "上路"
+    elif re.search(r"_(?:C|C1)(?:_|$)", up):
+        lane = "中路"
+    elif re.search(r"_(?:R|R1)(?:_|$)", up):
+        lane = "下路"
+
+    kind = "水晶" if ("INHIB" in up or "BARRACKS" in up) else "防御塔"
+    tier = kind
+    if kind == "防御塔":
+        m_num = re.search(r"_0?([1-5])(?:_|$)", up)
+        idx = int(m_num.group(1)) if m_num else 0
+        if lane == "中路":
+            tier = {5: "一塔", 4: "二塔", 3: "高地塔", 2: "门牙塔", 1: "门牙塔"}.get(idx, "防御塔")
+        else:
+            tier = {3: "一塔", 2: "二塔", 1: "高地塔"}.get(idx, "防御塔")
+
+    owner_rel = None
+    destroyed_by = None
+    if owner_team and my_side in ("ORDER", "CHAOS"):
+        owner_rel = "myTeam" if owner_team == my_side else "enemyTeam"
+        destroyed_by = "enemyTeam" if owner_rel == "myTeam" else "myTeam"
+
+    owner_zh = {"myTeam": "我方", "enemyTeam": "敌方"}.get(owner_rel or "", "")
+    label = f"{owner_zh}{lane or ''}{tier}".strip() or kind
+    out: dict[str, str] = {"kind": kind, "tier": tier, "label": label}
+    if lane:
+        out["lane"] = lane
+    if owner_rel:
+        out["ownerSide"] = owner_rel
+    if destroyed_by:
+        out["destroyedBySide"] = destroyed_by
+    return out
+
+
 def normalize_live_event(
     raw: dict[str, Any],
     label_map: dict[str, str] | None = None,
     side_map: dict[str, str] | None = None,
+    my_side: str | None = None,
 ) -> dict[str, Any]:
     label_map = label_map or {}
     side_map = side_map or {}
@@ -703,6 +812,12 @@ def normalize_live_event(
     if isinstance(killer_raw, str) and killer_raw.strip():
         k = killer_raw.strip()
         actor_side = side_map.get(k) or side_map.get(k.lower()) or side_map.get(_base_name(k))
+
+    raw_struct = raw.get("TurretKilled") or raw.get("InhibKilled") or raw.get("InhibRespawned") or raw.get("InhibRespawningSoon")
+    struct_info = _parse_structure_id(raw_struct, my_side)
+    if not actor_side and struct_info and raw.get("EventName") in ("TurretKilled", "InhibKilled", "FirstBrick"):
+        actor_side = struct_info.get("destroyedBySide")
+
     assisters = [
         lbl for a in (raw.get("Assisters") or [])
         if (lbl := _safe_entity_label(a, label_map))
@@ -714,11 +829,13 @@ def normalize_live_event(
         "actor": killer_raw,
         "target": victim_raw,
         "actorChampion": _safe_entity_label(killer_raw, label_map),
-        "targetChampion": _safe_entity_label(victim_raw, label_map),
+        "targetChampion": _safe_entity_label(victim_raw, label_map) or (struct_info.get("label") if struct_info else None),
         "actorSide": actor_side,
         "assistants": [],
         "assistChampions": assisters,
     }
+    if struct_info:
+        out["structure"] = struct_info
     if raw.get("DragonType"):
         out["dragonType"] = raw.get("DragonType")
     if raw.get("Stolen") is not None:
@@ -726,17 +843,11 @@ def normalize_live_event(
     return out
 
 
-DRAGON_RESPAWN_SEC = 300   # 元素小龙死后 5 分钟刷新
-ELDER_RESPAWN_SEC = 360    # 龙魂产生后，远古巨龙 6 分钟刷新
-BARON_RESPAWN_SEC = 360    # 男爵死后 6 分钟刷新
-FIRST_DRAGON_AT_SEC = 300  # 首条小龙 05:00
-FIRST_HORDE_AT_SEC = 360   # 虚空巢虫 06:00 首刷（14:00 退场）
-FIRST_HERALD_AT_SEC = 840  # 峡谷先锋 14:00 首刷（20:00 退场）
-FIRST_BARON_AT_SEC = 1500  # 男爵 25:00 首刷
+INHIB_RESPAWN_SEC = 300    # 水晶被破后 5 分钟重生
 
 
 def summarize_live_objectives(events: list[dict[str, Any]]) -> dict[str, Any]:
-    """根据全量对局事件统计双方已拿地图资源数（判断是否听牌/龙魂）。"""
+    """根据全量对局事件统计双方已拿地图资源数（判断是否听牌/龙魂，小兵推塔也可通过 structure 准确归属）。"""
     counts = {
         "myDragons": 0,
         "enemyDragons": 0,
@@ -749,10 +860,12 @@ def summarize_live_objectives(events: list[dict[str, Any]]) -> dict[str, Any]:
         "enemyVoidgrubs": 0,
         "myTurrets": 0,
         "enemyTurrets": 0,
+        "myInhibsTaken": 0,
+        "enemyInhibsTaken": 0,
     }
     for ev in events:
         etype = ev.get("type")
-        side = ev.get("actorSide")
+        side = ev.get("actorSide") or ((ev.get("structure") or {}).get("destroyedBySide"))
         is_my = side == "myTeam"
         is_enemy = side == "enemyTeam"
         if etype == "DragonKill":
@@ -782,18 +895,99 @@ def summarize_live_objectives(events: list[dict[str, Any]]) -> dict[str, Any]:
                 counts["myTurrets"] += 1
             elif is_enemy:
                 counts["enemyTurrets"] += 1
+        elif etype == "InhibKilled":
+            if is_my:
+                counts["myInhibsTaken"] += 1
+            elif is_enemy:
+                counts["enemyInhibsTaken"] += 1
     counts["dragonSoulClaimed"] = (
         counts["myDragons"] >= 4 or counts["enemyDragons"] >= 4 or counts["elderKills"] > 0
     )
     return counts
 
 
+def summarize_lane_structures(game_time: Any, events: list[dict[str, Any]]) -> dict[str, Any]:
+    """根据全量拆塔与破水晶事件，实时还原上/中/下三路当前最外层存活目标塔及破损水晶复活倒计时。"""
+    lanes = ("上路", "中路", "下路")
+    tier_order = ("一塔", "二塔", "高地塔")
+    fallen: dict[str, dict[str, set[str]]] = {
+        "myTeam": {ln: set() for ln in lanes},
+        "enemyTeam": {ln: set() for ln in lanes},
+    }
+    inhib_down_at: dict[tuple[str, str], float] = {}
+
+    try:
+        now = float(game_time) if game_time is not None else 0.0
+    except (TypeError, ValueError):
+        now = 0.0
+
+    for ev in events:
+        etype = ev.get("type")
+        st = ev.get("structure") or {}
+        owner = st.get("ownerSide")
+        lane = st.get("lane")
+        tier = st.get("tier")
+        t_sec = ev.get("timeSec")
+        if owner not in ("myTeam", "enemyTeam") or lane not in lanes:
+            continue
+        if etype == "TurretKilled" and tier:
+            fallen[owner][lane].add(tier)
+        elif etype == "InhibKilled" and isinstance(t_sec, (int, float)):
+            inhib_down_at[(owner, lane)] = float(t_sec)
+        elif etype == "InhibRespawned":
+            inhib_down_at.pop((owner, lane), None)
+
+    def _frontline(owner: str) -> dict[str, str]:
+        out: dict[str, str] = {}
+        for ln in lanes:
+            down_set = fallen[owner][ln]
+            nxt = next((t for t in tier_order if t not in down_set), None)
+            if nxt:
+                out[ln] = nxt
+            else:
+                inhib_broken = (owner, ln) in inhib_down_at and (now - inhib_down_at[(owner, ln)] < INHIB_RESPAWN_SEC)
+                out[ln] = "门牙塔(水晶已破)" if inhib_broken else "水晶"
+        return out
+
+    down_inhibs: list[dict[str, Any]] = []
+    for (owner, ln), killed_at in sorted(inhib_down_at.items()):
+        remain = int(round(INHIB_RESPAWN_SEC - (now - killed_at)))
+        if 0 < remain <= INHIB_RESPAWN_SEC:
+            down_inhibs.append({
+                "ownerSide": owner,
+                "ownerZh": "敌方" if owner == "enemyTeam" else "我方",
+                "lane": ln,
+                "respawnsInSec": remain,
+                "respawnsInText": fmt_mmss(remain),
+            })
+
+    enemy_front = _frontline("enemyTeam")
+    open_outer_lanes = [ln for ln in lanes if enemy_front.get(ln) == "一塔"]
+    return {
+        "enemyFrontline": enemy_front,
+        "myFrontline": _frontline("myTeam"),
+        "enemyOuterTurretsStanding": open_outer_lanes,
+        "downInhibitors": down_inhibs,
+    }
+
+
 def objective_timers(game_time: Any, events: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """基于全量事件在代码里算好小龙/远古龙/巢虫/先锋/男爵刷新倒计时，绝不让模型心算。"""
+    """基于全量事件与当前赛季官方时间轴（meta_sync）在代码里算好小龙/远古龙/巢虫/先锋/男爵倒计时。"""
     try:
         now = float(game_time)
     except (TypeError, ValueError):
         return []
+    rules = meta_sync.objective_rules()
+    first_dragon = rules["firstDragonSec"]
+    dragon_respawn_base = rules["dragonRespawnSec"]
+    elder_respawn = rules["elderRespawnSec"]
+    first_grubs = rules["firstVoidgrubsSec"]
+    grubs_despawn = rules["voidgrubsDespawnSec"]
+    first_herald = rules["firstHeraldSec"]
+    herald_despawn = rules["heraldDespawnSec"]
+    first_baron = rules["firstBaronSec"]
+    baron_respawn = rules["baronRespawnSec"]
+
     obj_counts = summarize_live_objectives(events)
     timers: list[dict[str, Any]] = []
 
@@ -816,35 +1010,35 @@ def objective_timers(game_time: Any, events: list[dict[str, Any]]) -> list[dict[
     ]
     is_elder = obj_counts["dragonSoulClaimed"]
     dragon_name = "远古巨龙" if is_elder else "小龙"
-    dragon_respawn = ELDER_RESPAWN_SEC if is_elder else DRAGON_RESPAWN_SEC
+    dragon_respawn = elder_respawn if is_elder else dragon_respawn_base
     last_drake = max(dragon_kills) if dragon_kills else None
-    _add_timer(dragon_name, (last_drake + dragon_respawn) if last_drake is not None else FIRST_DRAGON_AT_SEC, last_drake)
+    _add_timer(dragon_name, (last_drake + dragon_respawn) if last_drake is not None else first_dragon, last_drake)
 
-    # 2) 虚空巢虫（13:45 前有效）
-    if now < 825:
+    # 2) 虚空巢虫（08:00 单波 3 只，不重生，14:45 退场）
+    if now < grubs_despawn:
         horde_kills = [
             ev.get("timeSec") for ev in events
             if ev.get("type") == "HordeKill" and ev.get("timeSec") is not None
         ]
         if not horde_kills:
-            _add_timer("虚空巢虫", FIRST_HORDE_AT_SEC)
+            _add_timer("虚空巢虫", first_grubs)
 
-    # 3) 峡谷先锋（14:00 首刷，19:45 退场，单次）
-    if 600 <= now < 1185:
+    # 3) 峡谷先锋（15:00 首刷，19:45 退场，单次；11:00 起进入预告视野）
+    if max(660, first_herald - 240) <= now < herald_despawn:
         herald_kills = [
             ev.get("timeSec") for ev in events
             if ev.get("type") == "HeraldKill" and ev.get("timeSec") is not None
         ]
         if not herald_kills:
-            _add_timer("峡谷先锋", FIRST_HERALD_AT_SEC)
+            _add_timer("峡谷先锋", first_herald)
 
-    # 4) 男爵（25:00 首刷，死后 6 分钟刷）
+    # 4) 纳什男爵（20:00 首刷，死后 6 分钟重生）
     baron_kills = [
         ev.get("timeSec") for ev in events
         if ev.get("type") == "BaronKill" and ev.get("timeSec") is not None
     ]
     last_baron = max(baron_kills) if baron_kills else None
-    _add_timer("男爵", (last_baron + BARON_RESPAWN_SEC) if last_baron is not None else FIRST_BARON_AT_SEC, last_baron)
+    _add_timer("男爵", (last_baron + baron_respawn) if last_baron is not None else first_baron, last_baron)
     return timers
 
 
@@ -898,8 +1092,9 @@ def normalize_live_game(raw: dict[str, Any]) -> dict[str, Any]:
     blue = [normalize_live_player(player) for player in all_players if player.get("team") == "ORDER"]
     red = [normalize_live_player(player) for player in all_players if player.get("team") == "CHAOS"]
     raw_events = ((raw.get("events") or {}).get("Events")) or []
-    all_events = [normalize_live_event(event, label_map, side_map) for event in raw_events]
+    all_events = [normalize_live_event(event, label_map, side_map, my_side) for event in raw_events]
     game_time = game_data.get("gameTime")
+    raw_terrain = str(game_data.get("mapTerrain") or "Default")
 
     local_normalized = normalize_live_player(local_player or {}, active_player)
     local_normalized["side"] = {"ORDER": "blue", "CHAOS": "red"}.get(my_side)
@@ -907,6 +1102,7 @@ def normalize_live_game(raw: dict[str, Any]) -> dict[str, Any]:
         "gameTimeSec": game_time,
         "gameTimeText": fmt_mmss(game_time),
         "map": game_data.get("mapName"),
+        "mapTerrain": TERRAIN_ZH.get(raw_terrain, raw_terrain),
         "gameMode": game_data.get("gameMode"),
         "localPlayer": local_normalized,
         "teams": [
@@ -920,6 +1116,7 @@ def normalize_live_game(raw: dict[str, Any]) -> dict[str, Any]:
             "turrets": [],
         },
         "objectivesSummary": summarize_live_objectives(all_events),
+        "laneStructures": summarize_lane_structures(game_time, all_events),
         "objectiveTimers": objective_timers(game_time, all_events),
         "events": all_events[-30:],
     }
@@ -965,6 +1162,146 @@ def _most_fed(players: list[dict[str, Any]]) -> dict[str, Any] | None:
         "kda": f"{sc.get('kills', 0)}/{sc.get('deaths', 0)}/{sc.get('assists', 0)}",
         "itemsGold": (best.get("economy") or {}).get("itemsGold", 0),
     }
+
+
+POS_TO_LANE_ZH = {
+    "上单": "上路",
+    "中单": "中路",
+    "下路": "下路",
+    "辅助": "下路",
+}
+
+
+def build_tactical_guidance(
+    *,
+    game_time_sec: Any,
+    local_player: dict[str, Any],
+    my_players: list[dict[str, Any]],
+    enemy_players: list[dict[str, Any]],
+    alive_count: dict[str, int],
+    objective_timers_list: list[dict[str, Any]],
+    lane_structures: dict[str, Any],
+    economy_summary: dict[str, Any],
+) -> list[str]:
+    """在 Python 侧基于实时数字算死当下最高优先级的 1~3 条『现在该去干嘛』战术指令，杜绝大模型拍脑袋。"""
+    try:
+        gtime = float(game_time_sec or 0)
+    except (TypeError, ValueError):
+        gtime = 0.0
+
+    tips: list[str] = []
+    me_dead = bool(local_player.get("isDead"))
+    me_respawn = int(local_player.get("respawnTimerSec") or 0)
+    cur_gold = int(((local_player.get("economy") or {}).get("currentGold")) or 0)
+    hp_pct = ((local_player.get("health") or {}).get("pct"))
+    res_obj = local_player.get("resource") or {}
+    mana_pct = res_obj.get("pct") if res_obj.get("type") == "MANA" else None
+    my_pos = local_player.get("positionZh") or "未知"
+    my_alive = int(alive_count.get("myTeam") or 0)
+    enemy_alive = int(alive_count.get("enemyTeam") or 0)
+
+    enemy_front = (lane_structures or {}).get("enemyFrontline") or {}
+    open_outers = (lane_structures or {}).get("enemyOuterTurretsStanding") or []
+    down_inhibs = (lane_structures or {}).get("downInhibitors") or []
+
+    enemy_dead_list = [p for p in enemy_players if p.get("isDead")]
+    enemy_jg_dead = next(
+        (p for p in enemy_dead_list if p.get("positionZh") == "打野" and int(p.get("respawnTimerSec") or 0) >= 16),
+        None,
+    )
+    soon_reviving_enemies = [
+        p for p in enemy_dead_list if 1 <= int(p.get("respawnTimerSec") or 0) <= 10
+    ]
+    active_objs = [t["name"] for t in (objective_timers_list or []) if t.get("spawnsInSec") == 0]
+    upcoming_objs = [
+        t for t in (objective_timers_list or [])
+        if isinstance(t.get("spawnsInSec"), (int, float)) and 25 <= t["spawnsInSec"] <= 85
+    ]
+
+    # 1) 玩家灰屏期：直接给买装针对点 + 复活出门第一脚去向
+    if me_dead:
+        fed = (economy_summary or {}).get("mostFedEnemy") or {}
+        fed_tip = f"针对敌方最肥{fed.get('championName')}补装" if fed.get("championName") else "先把现金换成装备"
+        if upcoming_objs:
+            u = upcoming_objs[0]
+            dest = f"复活后直接靠{u['name']}（{int(u['spawnsInSec'])}秒后刷）占河道视野"
+        elif active_objs:
+            dest = f"复活后观察{active_objs[0]}视野，队友在拉扯就靠拢，少人就先收边线"
+        elif open_outers:
+            dest = f"复活后优先去{open_outers[0]}处理兵线并磨一塔镀层/血量"
+        else:
+            dest = "复活后先收安全兵线发育，别单人进黑区"
+        tips.append(f"灰屏休整（{me_respawn}秒复活，现金{cur_gold}金）：现在商店{fed_tip}，{dest}")
+        return tips
+
+    # 2) 防恋战警报：敌方多人 10 秒内即将集体复活，玩家残血或揣着巨款
+    if len(soon_reviving_enemies) >= 2 and (
+        (isinstance(hp_pct, int) and hp_pct < 60) or cur_gold >= 1300
+    ):
+        tips.append(
+            f"止损撤退：敌方{len(soon_reviving_enemies)}人将在10秒内复活且有家园卫士，切勿深追恋战，立刻后撤回城补装（当前现金{cur_gold}金）"
+        )
+
+    # 3) 多打少 / 敌方打野阵亡：抢资源或拔外塔窗口
+    if my_alive - enemy_alive >= 2 or enemy_jg_dead:
+        reason = (
+            f"敌方打野{enemy_jg_dead.get('championName')}阵亡({enemy_jg_dead.get('respawnTimerSec')}秒复活)"
+            if enemy_jg_dead
+            else f"场上人数优势({my_alive}打{enemy_alive})"
+        )
+        if active_objs:
+            tips.append(f"进攻窗口：{reason}，{ ' / '.join(active_objs) }已在场，优先动资源或直接拔最近外塔")
+        elif open_outers:
+            tips.append(f"推进窗口：{reason}，优先抱团推敌方{open_outers[0]}一塔吃赏金")
+        else:
+            tips.append(f"推进窗口：{reason}，立刻推线入侵敌方野区反野并压二塔/高地血量")
+
+    # 4) 少打多避战拦阻
+    elif enemy_alive - my_alive >= 2 and len(enemy_players) >= 3:
+        tips.append(f"避战警告：我方场上少人({my_alive}打{enemy_alive})，严禁接团或脸探河道，退守塔下清安全线等队友复活")
+
+    # 5) 关键资源刷新前 40~85 秒黄金回城补给窗
+    if upcoming_objs:
+        u = upcoming_objs[0]
+        rem = int(u["spawnsInSec"])
+        need_recall = (
+            cur_gold >= 1300
+            or (isinstance(hp_pct, int) and hp_pct < 50)
+            or (isinstance(mana_pct, int) and mana_pct < 25)
+        )
+        if need_recall and rem >= 40:
+            tips.append(
+                f"战前整备：{u['name']}还有{rem}秒刷新，你当前现金{cur_gold}金/状态不满，立刻推完眼前兵线回城出装再提前占河道视野"
+            )
+        else:
+            tips.append(f"资源准备：{u['name']}还有{rem}秒刷新，先把邻近兵线推过河道，利用精灵之光做好入口视野")
+
+    # 6) 平时状态枯竭或高额未花现金滞留
+    if not tips:
+        if isinstance(hp_pct, int) and hp_pct <= 28:
+            tips.append(f"残血危险：当前血量仅{hp_pct}%，极易被越塔或游走收割，立刻后撤回城补给")
+        elif isinstance(mana_pct, int) and mana_pct <= 15:
+            tips.append(f"空蓝滞留：当前蓝量仅{mana_pct}%，没有技能换血或逃生，清完安全兵就回城")
+        elif cur_gold >= 1900:
+            tips.append(f"巨款未花：兜里攒了{cur_gold}金没转化为装备，抓紧推完这波线回城消费")
+
+    # 7) 中期破塔转线与水晶超级兵运营（8 分钟后提供明确去向）
+    if gtime >= 480 and len(tips) < 2:
+        enemy_down_inhibs = [d["lane"] for d in down_inhibs if d.get("ownerSide") == "enemyTeam"]
+        my_down_inhibs = [d["lane"] for d in down_inhibs if d.get("ownerSide") == "myTeam"]
+        my_lane = POS_TO_LANE_ZH.get(my_pos)
+        if enemy_down_inhibs:
+            tips.append(
+                f"兵线运营：敌方{'/'.join(enemy_down_inhibs)}水晶已破有超级兵压力，别在该路硬越门牙，转控大龙/小龙或推其余分路外塔"
+            )
+        elif my_down_inhibs:
+            tips.append(f"防守止损：我方{'/'.join(my_down_inhibs)}水晶已破，先清理高地超级兵再抱团守资源视野，切勿分散单走")
+        elif my_lane and enemy_front.get(my_lane) != "一塔" and open_outers:
+            tips.append(
+                f"转线换塔：你原本所在{my_lane}敌方一塔已拔，避免单线过河深带被抓，优先转去敌方{open_outers[0]}推一塔解放地图"
+            )
+
+    return tips[:3]
 
 
 def get_live_game_summary() -> dict[str, Any]:
@@ -1039,32 +1376,70 @@ def get_live_game_summary() -> dict[str, Any]:
         ],
         "summonerSpells": local_player.get("summonerSpells"),
     }
-    if local_player.get("health"):
-        local_summary["health"] = local_player["health"]
-    if local_player.get("combatStats"):
-        local_summary["combatStats"] = local_player["combatStats"]
-    if local_player.get("activeRunes"):
-        local_summary["activeRunes"] = local_player["activeRunes"]
+    for opt_key in ("health", "resource", "abilities", "visionGear", "combatStats", "activeRunes"):
+        if local_player.get(opt_key):
+            local_summary[opt_key] = local_player[opt_key]
 
-    return {
+    my_pos_zh = local_player.get("positionZh")
+    if my_pos_zh and my_pos_zh != "未知":
+        lane_opp = next((p for p in enemy_players if p.get("positionZh") == my_pos_zh), None)
+        if lane_opp:
+            my_lv = int(local_player.get("level") or 0)
+            opp_lv = int(lane_opp.get("level") or 0)
+            my_ig = int(((local_player.get("economy") or {}).get("itemsGold")) or 0)
+            opp_ig = int(((lane_opp.get("economy") or {}).get("itemsGold")) or 0)
+            local_summary["laneMatchup"] = {
+                "opponent": lane_opp.get("championName"),
+                "levelDiff": my_lv - opp_lv,
+                "itemsGoldDiff": my_ig - opp_ig,
+                "opponentIsDead": bool(lane_opp.get("isDead")),
+                "opponentRespawnSec": int(lane_opp.get("respawnTimerSec") or 0),
+                "opponentItems": [
+                    it.get("name") for it in (lane_opp.get("items") or [])
+                    if it.get("slot") != 6 and it.get("name")
+                ],
+            }
+
+    lane_structures = live_game.get("laneStructures") or {}
+    obj_timers = live_game.get("objectiveTimers") or []
+    tactical_action = build_tactical_guidance(
+        game_time_sec=live_game.get("gameTimeSec"),
+        local_player=local_summary,
+        my_players=my_players,
+        enemy_players=enemy_players,
+        alive_count=alive_count,
+        objective_timers_list=obj_timers,
+        lane_structures=lane_structures,
+        economy_summary=economy_summary,
+    )
+
+    out_live: dict[str, Any] = {
+        "gameTimeSec": live_game.get("gameTimeSec"),
+        "gameTimeText": live_game.get("gameTimeText"),
+        "aliveCount": alive_count,
+        "economySummary": economy_summary,
+        "objectivesSummary": live_game.get("objectivesSummary"),
+        "laneStructures": lane_structures,
+        "objectiveTimers": obj_timers,
+        "tacticalAction": tactical_action,
+        "gameMode": live_game.get("gameMode"),
+        "map": live_game.get("map"),
+        "mapTerrain": live_game.get("mapTerrain"),
+        "localPlayer": local_summary,
+        "teams": teams,
+        "recentEvents": live_game.get("events", [])[-10:],
+    }
+    out = {
         "schemaVersion": state["schemaVersion"],
         "collectedAt": state["collectedAt"],
         "phase": state["phase"],
         "availability": state["availability"],
-        "liveGame": {
-            "gameTimeSec": live_game.get("gameTimeSec"),
-            "gameTimeText": live_game.get("gameTimeText"),
-            "aliveCount": alive_count,
-            "economySummary": economy_summary,
-            "objectivesSummary": live_game.get("objectivesSummary"),
-            "objectiveTimers": live_game.get("objectiveTimers") or [],
-            "gameMode": live_game.get("gameMode"),
-            "map": live_game.get("map"),
-            "localPlayer": local_summary,
-            "teams": teams,
-            "recentEvents": live_game.get("events", [])[-10:],
-        },
+        "liveGame": out_live,
     }
+    patch_hits = meta_sync.match_patch_notes_for_state(out)
+    if patch_hits:
+        out_live["activePatchChanges"] = patch_hits
+    return out
 
 
 def _find_match_participant(raw: dict[str, Any], my_puuid: str | None, my_summoner_id: int | None) -> dict[str, Any]:
@@ -1367,7 +1742,7 @@ def get_ingame_lineup() -> dict[str, Any]:
     my_champ = next((_champ_zh(p.get("championId"))
                      for p in ally_raw if p.get("puuid") == my_puuid), None)
 
-    return {
+    lineup_out = {
         "schemaVersion": SCHEMA_VERSION,
         "collectedAt": now_iso(),
         "phase": phase,
@@ -1380,6 +1755,10 @@ def get_ingame_lineup() -> dict[str, Any]:
         "myTeam": build_team(ally_raw),
         "enemyTeam": build_team(enemy_raw),
     }
+    patch_hits = meta_sync.match_patch_notes_for_state(lineup_out)
+    if patch_hits:
+        lineup_out["activePatchChanges"] = patch_hits
+    return lineup_out
 
 
 def analyze_current_game() -> dict[str, Any]:
@@ -1556,10 +1935,11 @@ TOOLS = [
     },
     {
         "name": "get_current_items",
-        "description": "获取玩家客户端当前版本召唤师峡谷商店的真实装备清单（中文名/价格/属性/特效名）。给任何出装建议之前必须先调用，只推荐清单里存在的装备，属性以返回值为准，你记忆里的旧版本装备和数值可能早已改动。要某几件装备特效的完整数值，传 names。",
+        "description": "查询当前版本召唤师峡谷商店真实成装与鞋子。优先传 query 按属性/关键词过滤（如 '重伤'、'护甲'、'魔抗'、'法穿'、'穿甲'、'暴击'、'法术强度'）或传 names 查指定装备完整特效，只推荐返回值里存在的装备。",
         "inputSchema": {"type": "object", "additionalProperties": False, "properties": {
+            "query": {"type": "string", "description": "可选：按属性或关键词筛选以节省开销，如 '护甲'、'魔抗'、'重伤'、'穿甲'、'法术强度'、'鞋'"},
             "names": {"type": "array", "items": {"type": "string"},
-                      "description": "可选：要看完整说明的装备中文名，如 [\"黑色切割者\", \"收集者\"]"}}},
+                      "description": "可选：要看完整特效数值的装备中文名，如 [\"黑色切割者\"]"}}},
         "annotations": READ_ONLY_ANNOTATIONS,
     },
     {
@@ -1611,7 +1991,7 @@ def call_tool(name: str, arguments: dict[str, Any] | None) -> Any:
     if name == "analyze_current_game":
         return sanitize_output(analyze_current_game())
     if name == "get_current_items":
-        return dragon.shop_items(arguments.get("names"))
+        return dragon.shop_items(arguments.get("names"), query=arguments.get("query"))
     if name == "get_my_runes":
         return sanitize_output(get_my_runes())
     if name == "get_champion_info":

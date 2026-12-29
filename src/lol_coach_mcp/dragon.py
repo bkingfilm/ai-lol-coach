@@ -283,34 +283,54 @@ def _client_sr_items() -> list:
     return _CLIENT_ITEMS
 
 
+def _compress_stat_text(text: str) -> str:
+    """精简装备属性文案中的冗余空格与重复词，零信息损失省 Token。"""
+    s = (text or "").replace("法术强度", "法强").replace("攻击速度", "攻速").replace("移动速度", "移速")
+    s = s.replace("魔法抗性", "魔抗").replace("生命值", "生命").replace("技能急速", "急速")
+    s = s.replace("暴击几率", "暴击").replace("基础法力回复", "回蓝").replace("基础生命回复", "回血")
+    return _re.sub(r"\s+", " ", s).strip()
+
+
 def _item_brief(it: dict) -> str:
     desc = it.get("description") or ""
     stats = _re.search(r"<stats>(.*?)</stats>", desc, _re.S)
-    stat_text = _plain(stats.group(1)) if stats else ""
+    stat_text = _compress_stat_text(_plain(stats.group(1))) if stats else ""
     passives = _re.findall(r"<passive>(.*?)</passive>", desc) + _re.findall(r"<active>(.*?)</active>", desc)
-    tail = f" | 特效: {'、'.join(_plain(p) for p in passives)}" if passives else ""
-    return f"{it['name']}（{it.get('priceTotal')}金）: {stat_text}{tail}"
+    tail = f"|{'/'.join(_plain(p)[:18] for p in passives[:2])}" if passives else ""
+    return f"{it['name']}({it.get('priceTotal')}):{stat_text}{tail}"
 
 
-def shop_items(names: list | None = None) -> dict:
-    """当前版本召唤师峡谷商店装备。默认给全部装备的属性摘要；传 names 给这些装备的完整说明。"""
+def shop_items(names: list | None = None, query: str | None = None) -> dict:
+    """当前版本召唤师峡谷商店装备。支持 names 查完整特效，或 query 按属性/关键词过滤大幅省 Token。"""
     items = _client_sr_items()
+    kw = (query or "").strip().lower()
     if items:
         if names:
             wanted = [n for n in names if n]
             hit = [it for it in items if any(w in it["name"] or it["name"] in w for w in wanted)]
-            return {"patchVersion": client_patch(), "source": "本机客户端",
-                    "items": [f"{it['name']}（{it.get('priceTotal')}金）: {_plain(it.get('description'))}"
-                              for it in hit] or [f"商店里没有：{'、'.join(wanted)}"]}
-        lines = sorted(_item_brief(it) for it in items)
+            return {
+                "patchVersion": client_patch(),
+                "items": [f"{it['name']}({it.get('priceTotal')}):{_plain(it.get('description'))}" for it in hit]
+                or [f"商店无:{'、'.join(wanted)}"],
+            }
+        seen_names: set[str] = set()
+        lines = []
+        for it in items:
+            nm = it.get("name") or ""
+            if not nm or nm in seen_names:
+                continue
+            full_plain = _plain(it.get("description") or "")
+            if kw and kw not in nm.lower() and kw not in full_plain.lower():
+                continue
+            seen_names.add(nm)
+            lines.append(_item_brief(it))
+        lines.sort()
         return {
             "patchVersion": client_patch(),
-            "source": "本机客户端（与玩家客户端版本一致）",
-            "note": "这是当前版本召唤师峡谷商店的真实装备和属性，出装建议只能从这里挑；要看某件装备特效的具体数值，用 names 参数再查",
             "count": len(lines),
             "items": lines,
         }
-    return _ddragon_shop_items()
+    return _ddragon_shop_items(names=names, query=kw)
 
 
 def champion_info(name: str) -> dict:
@@ -368,25 +388,56 @@ def champion_info(name: str) -> dict:
     }
 
 
-def _ddragon_shop_items() -> dict:
-    """客户端没开时的兜底：Riot Data Dragon（联网，按最新版本）。"""
+def _ddragon_shop_items(names: list | None = None, query: str = "") -> dict:
+    """客户端没开时的兜底：Riot Data Dragon（过滤掉 6 位数娱乐模式变体与重复名，支持 names/query 省 Token）。"""
     ensure_loaded()
+    kw = (query or "").strip().lower()
+    if names:
+        wanted = [n for n in names if n]
+        hit_lines = []
+        seen_hit: set[str] = set()
+        for iid_str, entry in (_ITEMS or {}).items():
+            if not (iid_str.isdigit() and 1000 <= int(iid_str) < 10000):
+                continue
+            gold = entry.get("gold", {})
+            nm = entry.get("name", "")
+            if not nm or nm in seen_hit or not gold.get("purchasable") or not entry.get("maps", {}).get("11"):
+                continue
+            if any(w in nm or nm in w for w in wanted):
+                seen_hit.add(nm)
+                hit_lines.append(f"{nm}({gold.get('total')}):{_plain(entry.get('description', ''))}")
+        return {"patchVersion": _VERSION, "items": hit_lines or [f"商店无:{'、'.join(wanted)}"]}
+
     lines = []
-    for entry in (_ITEMS or {}).values():
+    seen_names: set[str] = set()
+    for iid_str, entry in (_ITEMS or {}).items():
+        if not (iid_str.isdigit() and 1000 <= int(iid_str) < 10000):
+            continue
         gold = entry.get("gold", {})
-        if not gold.get("purchasable") or gold.get("total", 0) < 900:
+        total_g = gold.get("total", 0)
+        # 无过滤词时只返回成装与二级鞋（total>=1600 或鞋子 tag），过滤掉几十件过渡小散件，省一半 Token
+        tags = entry.get("tags") or []
+        min_gold = 900 if (kw or "Boots" in tags) else 2100
+        if not gold.get("purchasable") or total_g < min_gold:
             continue
         if not entry.get("maps", {}).get("11"):
             continue
+        if entry.get("requiredChampion") or entry.get("requiredAlly"):
+            continue
         name = entry.get("name", "")
-        stats = _re.search(r"<stats>(.*?)</stats>", entry.get("description", "") or "", _re.S)
-        plain = _plain(stats.group(1)) if stats else (entry.get("plaintext", "") or "")
-        lines.append(f"{name}（{gold['total']}金）: {plain}")
+        if not name or name in seen_names:
+            continue
+        desc_raw = entry.get("description", "") or ""
+        full_plain = _plain(desc_raw)
+        if kw and kw not in name.lower() and kw not in full_plain.lower():
+            continue
+        seen_names.add(name)
+        stats = _re.search(r"<stats>(.*?)</stats>", desc_raw, _re.S)
+        plain = _compress_stat_text(_plain(stats.group(1)) if stats else (entry.get("plaintext", "") or ""))
+        lines.append(f"{name}({total_g}):{plain}")
     lines.sort()
     return {
         "patchVersion": _VERSION,
-        "source": "Riot Data Dragon（客户端未开时的兜底）",
-        "note": "这是当前版本召唤师峡谷商店的真实装备清单，出装建议只能从这里挑",
         "count": len(lines),
         "items": lines,
     }

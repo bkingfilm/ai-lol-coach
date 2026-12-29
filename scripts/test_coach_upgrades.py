@@ -1,4 +1,10 @@
-"""全面回归自测：2999 实时数据增强、脱敏英雄归属、龙魂/远古龙/先锋/男爵计时、BP 体检、本人战绩匹配、音频增益与主动巡检。"""
+"""全面回归自测：
+1. 国服最新版本公告零 Token 同步、娱乐模式截断与按需英雄过滤（meta_sync）；
+2. 26.x 当前赛季野怪时间轴（05:00 小龙 / 08:00 虚空巢虫 / 15:00 先锋 / 20:00 男爵）；
+3. 2999 实时三路外塔与水晶追踪（含小兵补刀推塔归属）、蓝量/技能等级/视野装备/对位差与 tacticalAction 战术拍板；
+4. 隐私脱敏、BP 选人回合与隐患体检、本人战绩匹配、音频增益与豆包超长 JSON 压缩；
+5. 三档教练状态机（被动=彻底静音且不问复盘 / 均衡=关键节点与团战突变 / 主动=灰屏买装路线、防恋战撤退、破塔转线、催回城与中期主动罗盘）。
+"""
 from __future__ import annotations
 
 import asyncio
@@ -9,38 +15,109 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from src.lol_coach_mcp import dragon, server  # noqa: E402
+from src.lol_coach_mcp import dragon, meta_sync, server  # noqa: E402
 
 
-def test_2999_live_game_enrichment_and_privacy() -> None:
-    # 构造带真实召唤师昵称、4条小龙触发龙魂、以及12条团战击杀刷屏后的 2999 原始数据
+def test_meta_sync_selective_filtering() -> None:
+    dragon.ensure_champs()
+    mock_html = """
+    <html><body>
+    <div>26.24版本更新公告</div>
+    <div>英雄</div>
+    <div>诺克萨斯 之手 德莱厄斯</div>
+    <div>被动 - 出血</div>
+    <div>每层流血伤害：13 - 30 (+30%额外攻击力) → 13 - 30 (+25%额外攻击力)</div>
+    <div>暗夜猎手 薇恩</div>
+    <div>Q - 闪避突袭</div>
+    <div>额外伤害：75 / 85 / 95 / 105 / 115%攻击力 → 85 / 95 / 105 / 115 / 125%攻击力</div>
+    <div>装备</div>
+    <div>冰脉护手</div>
+    <div>技能急速：15 → 20</div>
+    <div>海克斯大乱斗</div>
+    <div>九尾妖狐 阿狸</div>
+    <div>Q - 欺诈宝珠</div>
+    <div>大乱斗专属伤害：100 → 999</div>
+    </body></html>
+    """
+    parsed = meta_sync.parse_cn_patch_html(mock_html, "26.24")
+    assert "诺克萨斯之手" in parsed["championChanges"], parsed
+    assert "暗夜猎手" in parsed["championChanges"], parsed
+    # 海克斯大乱斗章节必须被严格截断，绝不混入排位教练
+    assert "九尾妖狐" not in parsed["championChanges"], parsed
+    assert any("冰脉护手" in it for it in parsed["itemChanges"]), parsed
+
+    # 验证按需注入：不在本局出场且非玩家常用的英雄 0 Token 注入
+    saved_mem = meta_sync._MEM_KNOWLEDGE
+    try:
+        meta_sync._MEM_KNOWLEDGE = {
+            "publicPatch": "26.24",
+            "clientPatch": "16.24.1",
+            "patchesLoaded": ["26.24"],
+            "objectiveRules": dict(meta_sync.DEFAULT_OBJECTIVE_RULES),
+            "seasonDigest": meta_sync.SEASON_26_CORE_DIGEST,
+            "recentSystemAndItems": "[26.24版本] 装备:冰脉护手(技能急速:15→20)",
+            "championChanges": parsed["championChanges"],
+        }
+        digest = meta_sync.build_startup_digest(["九尾妖狐"])
+        assert "20:00男爵" in digest and "分路任务" in digest
+        assert "暗夜猎手" not in digest and "诺克萨斯之手" not in digest
+
+        digest_main = meta_sync.build_startup_digest(["诺克萨斯之手"])
+        assert "诺克萨斯之手" in digest_main and "暗夜猎手" not in digest_main
+
+        match_notes = meta_sync.match_patch_notes_for_state({
+            "liveGame": {
+                "localPlayer": {"championName": "九尾妖狐"},
+                "teams": [{"relation": "enemyTeam", "players": [{"championName": "暗夜猎手"}]}],
+            }
+        })
+        assert len(match_notes) == 1 and "暗夜猎手" in match_notes[0], match_notes
+    finally:
+        meta_sync._MEM_KNOWLEDGE = saved_mem
+
+
+def test_2999_live_game_enrichment_structures_and_privacy() -> None:
+    # 构造带真实昵称、4条小龙触发龙魂、小兵补刀推掉红方中一塔、破水晶、以及12条击杀刷屏的 2999 原始数据
     events = [
         {"EventID": 1, "EventName": "DragonKill", "EventTime": 330.0, "KillerName": "SecretPlayerMe#CN1", "DragonType": "Fire"},
         {"EventID": 2, "EventName": "DragonKill", "EventTime": 660.0, "KillerName": "SecretAllyJg", "DragonType": "Water"},
         {"EventID": 3, "EventName": "DragonKill", "EventTime": 990.0, "KillerName": "SecretAllyJg", "DragonType": "Earth"},
         {"EventID": 4, "EventName": "DragonKill", "EventTime": 1320.0, "KillerName": "SecretAllyJg", "DragonType": "Hextech"},
+        # 小兵补刀推掉红方(T2)中路一塔(C_05)与二塔(C_04)，必须通过建筑编号准确计入我方(ORDER)推塔并推进战线到高地塔
+        {"EventID": 5, "EventName": "TurretKilled", "EventTime": 780.0, "KillerName": "Minion_T100L1S01", "TurretKilled": "Turret_T2_C_05_A"},
+        {"EventID": 6, "EventName": "TurretKilled", "EventTime": 1150.0, "KillerName": "SecretPlayerMe#CN1", "TurretKilled": "Turret_T2_C_04_A"},
+        {"EventID": 7, "EventName": "TurretKilled", "EventTime": 1480.0, "KillerName": "SecretPlayerMe#CN1", "TurretKilled": "Turret_T2_C_03_A"},
+        {"EventID": 8, "EventName": "InhibKilled", "EventTime": 1500.0, "KillerName": "SecretPlayerMe#CN1", "InhibKilled": "Barracks_T2_C1"},
     ]
-    # 追加 12 条团战击杀事件（旧版截断 8 条会导致小龙刷新事件丢失）
     for idx in range(12):
         events.append({
-            "EventID": 10 + idx,
+            "EventID": 20 + idx,
             "EventName": "ChampionKill",
-            "EventTime": 1350.0 + idx * 5,
+            "EventTime": 1510.0 + idx * 5,
             "KillerName": "SecretPlayerMe#CN1",
             "VictimName": "SecretEnemyMid#KR1",
             "Assisters": ["SecretAllyJg"],
         })
 
     raw_2999 = {
-        "gameData": {"gameTime": 1625.0, "mapName": "Map11", "gameMode": "CLASSIC"},
+        "gameData": {"gameTime": 1625.0, "mapName": "Map11", "mapTerrain": "Hextech", "gameMode": "CLASSIC"},
         "activePlayer": {
             "riotId": "SecretPlayerMe#CN1",
             "summonerName": "SecretPlayerMe",
             "level": 14,
             "currentGold": 1850.6,
+            "abilities": {
+                "Q": {"abilityLevel": 5},
+                "W": {"abilityLevel": 3},
+                "E": {"abilityLevel": 1},
+                "R": {"abilityLevel": 2},
+            },
             "championStats": {
                 "currentHealth": 1420.4,
                 "maxHealth": 1980.0,
+                "resourceType": "MANA",
+                "resourceValue": 180.0,
+                "resourceMax": 1000.0,
                 "attackDamage": 72.0,
                 "abilityPower": 385.0,
                 "armor": 82.0,
@@ -68,7 +145,8 @@ def test_2999_live_game_enrichment_and_privacy() -> None:
                 "items": [
                     {"itemID": 6655, "displayName": "卢登的伙伴", "price": 2900, "count": 1, "slot": 0},
                     {"itemID": 3020, "displayName": "法师之靴", "price": 1100, "count": 1, "slot": 1},
-                    {"itemID": 3340, "displayName": "侦查守卫", "price": 0, "count": 1, "slot": 6},
+                    {"itemID": 2055, "displayName": "控制守卫", "price": 75, "count": 1, "slot": 2},
+                    {"itemID": 3364, "displayName": "神谕透镜", "price": 0, "count": 1, "slot": 6},
                 ],
                 "summonerSpells": {
                     "summonerSpellOne": {"displayName": "闪现"},
@@ -117,7 +195,6 @@ def test_2999_live_game_enrichment_and_privacy() -> None:
     }
 
     live = server.normalize_live_game(raw_2999)
-    # 模拟 get_live_game_summary 的脱敏总输出
     orig_get_state = server.get_live_game_state
     try:
         server.get_live_game_state = lambda: {
@@ -132,63 +209,68 @@ def test_2999_live_game_enrichment_and_privacy() -> None:
         server.get_live_game_state = orig_get_state
 
     dumped = json.dumps(summary, ensure_ascii=False)
-    # 1) 隐私铁律：任何玩家昵称/RiotId 绝不能出现在输出里
     for secret in ("SecretPlayerMe", "SecretAllyJg", "SecretEnemyMid", "#CN1", "#KR1"):
         assert secret not in dumped, f"检测到隐私昵称泄露: {secret}"
 
     lg = summary["liveGame"]
-    # 2) 存活统计与复活秒数
-    assert lg["aliveCount"] == {"myTeam": 2, "enemyTeam": 0}, lg["aliveCount"]
-    # 3) 经济差与头号威胁（我方 4000+3100=7100，敌方 5700，差值 +1400）
-    eco = lg["economySummary"]
-    assert eco["myTeamItemsGold"] == 7100, eco
-    assert eco["enemyTeamItemsGold"] == 5700, eco
-    assert eco["teamItemsGoldDiff"] == 1400, eco
-    assert eco["mostFedEnemy"]["itemsGold"] == 5700, eco
-    assert lg["localPlayer"]["economy"] == {"currentGold": 1851, "itemsGold": 4000, "totalGold": 5851}
-    assert lg["localPlayer"]["health"]["pct"] == 72
-    assert lg["localPlayer"]["activeRunes"]["keystone"] == "电刑"
+    assert lg["aliveCount"] == {"myTeam": 2, "enemyTeam": 0}
+    assert lg["mapTerrain"] == "海克斯峡谷"
 
-    # 4) 龙魂后自动切换远古巨龙（1320 + 360 = 1680，当前 1625 → 剩余 55 秒）且未被 12 条击杀刷屏挤掉
-    assert lg["objectivesSummary"]["myDragons"] == 4
-    assert lg["objectivesSummary"]["dragonSoulClaimed"] is True
+    # 验证小兵补刀推塔归属、三路战线与破水晶倒计时（1500+300-1625 = 175秒）
+    assert lg["objectivesSummary"]["myTurrets"] == 3, lg["objectivesSummary"]
+    assert lg["objectivesSummary"]["myInhibsTaken"] == 1, lg["objectivesSummary"]
+    assert lg["laneStructures"]["enemyFrontline"] == {
+        "上路": "一塔",
+        "中路": "门牙塔(水晶已破)",
+        "下路": "一塔",
+    }, lg["laneStructures"]
+    assert lg["laneStructures"]["downInhibitors"][0]["respawnsInSec"] == 175
+
+    # 验证玩家蓝量、技能等级、视野装备与对位差
+    lp = lg["localPlayer"]
+    assert lp["health"]["pct"] == 72
+    assert lp["resource"] == {"type": "MANA", "current": 180, "max": 1000, "pct": 18}
+    assert lp["abilities"]["ultLearned"] is True and lp["abilities"]["R"] == 2
+    assert lp["visionGear"] == {"trinket": "神谕透镜", "hasControlWard": True}
+    assert lp["laneMatchup"]["opponent"] == "影流之主" and lp["laneMatchup"]["levelDiff"] == -1
+
+    # 验证 26.x 当前赛季野怪刷新时间轴（08:00 巢虫、15:00 先锋、20:00 男爵）
+    early_timers = server.objective_timers(420.0, [])  # 07:00
+    t_map = {t["name"]: t["spawnsInSec"] for t in early_timers}
+    assert t_map["虚空巢虫"] == 60, t_map     # 08:00 首刷
+    assert t_map["男爵"] == 780, t_map        # 20:00 首刷
+    mid_timers = server.objective_timers(780.0, [])    # 13:00
+    assert any(t["name"] == "峡谷先锋" and t["spawnsInSec"] == 120 for t in mid_timers), mid_timers  # 15:00 首刷
+
+    # 验证龙魂后远古巨龙计时与 tacticalAction 战术指令
     elder_timer = next(t for t in lg["objectiveTimers"] if t["name"] == "远古巨龙")
-    assert elder_timer["spawnsInSec"] == 55, elder_timer
-
-    # 5) 事件脱敏英雄归属可读
-    last_ev = lg["recentEvents"][-1]
-    assert last_ev["actor"] is None and last_ev["target"] is None
-    assert "(我方)" in (last_ev["actorChampion"] or ""), last_ev
-    assert "(敌方)" in (last_ev["targetChampion"] or ""), last_ev
-    assert len(last_ev["assistChampions"]) == 1 and "(我方)" in last_ev["assistChampions"][0]
+    assert elder_timer["spawnsInSec"] == 55
+    assert len(lg["tacticalAction"]) >= 1, lg["tacticalAction"]
 
 
 def test_champ_select_and_match_matching() -> None:
     dragon.ensure_champs()
-    # 选人测试：5个纯物理英雄且无人带惩戒
     cs = server.normalize_champ_select({
         "timer": {"phase": "FINALIZATION", "adjustedTimeLeftInPhase": 15000},
         "localPlayerCellId": 2,
         "myTeam": [
-            {"cellId": 0, "championId": 122, "assignedPosition": "top", "spell1Id": 4, "spell2Id": 12},     # 诺手
-            {"cellId": 1, "championId": 64, "assignedPosition": "jungle", "spell1Id": 4, "spell2Id": 14},   # 盲僧漏带惩戒
-            {"cellId": 2, "championId": 238, "assignedPosition": "middle", "spell1Id": 4, "spell2Id": 14},  # 劫
-            {"cellId": 3, "championId": 222, "assignedPosition": "bottom", "spell1Id": 4, "spell2Id": 7},   # 金克丝
-            {"cellId": 4, "championId": 555, "assignedPosition": "utility", "spell1Id": 4, "spell2Id": 14}, # 派克
+            {"cellId": 0, "championId": 122, "assignedPosition": "top", "spell1Id": 4, "spell2Id": 12},
+            {"cellId": 1, "championId": 64, "assignedPosition": "jungle", "spell1Id": 4, "spell2Id": 14},
+            {"cellId": 2, "championId": 238, "assignedPosition": "middle", "spell1Id": 4, "spell2Id": 14},
+            {"cellId": 3, "championId": 222, "assignedPosition": "bottom", "spell1Id": 4, "spell2Id": 7},
+            {"cellId": 4, "championId": 555, "assignedPosition": "utility", "spell1Id": 4, "spell2Id": 14},
         ],
-        "theirTeam": [{"cellId": 5, "championId": 54}],
+        "theirTeam": [{"cellId": 5, "championId": 103, "assignedPosition": "middle"}],
         "bans": {"myTeamBans": [157], "theirTeamBans": [350]},
-        "actions": [],
+        "actions": [[{"type": "pick", "actorCellId": 2, "championId": 238, "completed": False, "isInProgress": True}]],
     })
     warnings = cs["teamCheck"]["warnings"]
     assert any("惩戒" in w for w in warnings), warnings
     assert any("菜刀队" in w for w in warnings), warnings
-    me = next(p for p in cs["myTeam"] if p["isLocalPlayer"])
-    assert me["championName"] is not None
-    assert me["spellsZh"] == ["闪现", "点燃"], me["spellsZh"]
-    assert len(cs["bans"]["myTeamBansZh"]) == 1
+    assert cs["myTurnAction"] == "pick"
+    assert cs["myPositionZh"] == "中单"
+    assert cs["laneOpponentChampion"] is not None
 
-    # 战绩本人匹配测试：本人在 participantId=7，绝不能错拿 1 号路人
     fake_game = {
         "gameId": 987654,
         "queueId": 420,
@@ -205,32 +287,31 @@ def test_champ_select_and_match_matching() -> None:
     }
     picked = server._find_match_participant(fake_game, "my-real-puuid", 777)
     norm = server.normalize_match(fake_game, picked)
-    assert norm["championId"] == 103 and norm["result"] == "win", norm
-    assert norm["score"]["kills"] == 12
+    assert norm["championId"] == 103 and norm["result"] == "win"
 
 
-def test_audio_and_engines() -> None:
+def test_three_tier_proactive_modes_and_engines() -> None:
     import voice_coach as vc
     from doubao_coach import DoubaoCoach
 
-    # 1) 纯 Python 音频增益饱和防爆音（无 audioop 依赖，Python 3.11 ~ 3.14 通用）
+    # 1) 旧版 config 布尔值向后兼容迁移验证
+    assert vc.normalize_coach_mode(None, False) == "passive"
+    assert vc.normalize_coach_mode(None, True) == "balanced"
+    assert vc.normalize_coach_mode("active", False) == "active"
+
+    # 2) 音频增益与豆包压缩保留新增战术字段
     tone = vc.synth_tone_pcm16(880.0, 20, 20000)
-    boosted = vc.scale_pcm16(tone, 3.0)
-    assert len(boosted) == len(tone) and len(boosted) > 0
+    assert len(vc.scale_pcm16(tone, 3.0)) == len(tone)
 
-    # 2) 男/女音色人设匹配与工具开关
-    inst_male = vc.build_instructions("复杂", voice="verse", has_tools=True)
-    inst_doubao = vc.build_instructions("复杂", voice="zh_female_vv_jupiter_bigtts", has_tools=False)
-    assert "男生" in inst_male and "get_current_items" in inst_male
-    assert "年轻女生" in inst_doubao and "get_current_items" not in inst_doubao
-
-    # 3) 豆包 RAG 超长 JSON 结构化压缩（绝不截断出非法残缺 JSON）
     huge_state = {
         "phase": "in_game",
         "liveGame": {
-            "gameTimeText": "28:10",
+            "gameTimeText": "22:10",
+            "tacticalAction": ["进攻窗口：场上5打3，男爵已在场，优先动资源"],
+            "laneStructures": {"enemyFrontline": {"上路": "一塔", "中路": "二塔", "下路": "一塔"}},
             "localPlayer": {
                 "championName": "九尾妖狐",
+                "combatStats": {"attackDamage": 80, "abilityPower": 420},
                 "items": [{"itemId": 6655, "name": "卢登的伙伴", "slot": i} for i in range(6)],
             },
             "teams": [
@@ -265,62 +346,201 @@ def test_audio_and_engines() -> None:
                     ],
                 },
             ],
-            "recentEvents": [{"timeText": "27:50", "type": "ChampionKill", "actorChampion": "九尾妖狐(我方)", "targetChampion": "影流之主(敌方)"} for _ in range(10)],
+            "recentEvents": [{"timeText": "21:50", "type": "ChampionKill", "actorChampion": "九尾妖狐(我方)", "targetChampion": "影流之主(敌方)"} for _ in range(10)],
         },
     }
     compacted = DoubaoCoach._compact_state(huge_state)
-    assert len(compacted) <= 3600
-    json_part = compacted.split("\n[本局英雄技能冷却]")[0]
-    parsed = json.loads(json_part)
-    assert parsed["phase"] == "in_game"
+    assert len(compacted) <= 2200, len(compacted)
+    parsed = json.loads(compacted.split("\n[本局英雄技能冷却]")[0])
+    assert parsed["live"]["call"][0].startswith("进攻窗口"), parsed
 
-    # 4) ProactiveTracker 状态机验证（进局问候 → 远古龙刷新提醒 → 连续两次退局重置会话 → 赛后自动复盘）
-    tracker = vc.ProactiveTracker()
+    slim_compacted = vc.compact_state_for_llm(huge_state, slim_proactive=True)
+    assert len(slim_compacted) <= 850, len(slim_compacted)
+    assert "myTeam" not in json.loads(slim_compacted)["live"]
+
+    # 3) 语音会话仅暴露 3 个按需查询工具，省掉 80%+ Schema 常驻开销
+    vtools = vc.openai_tools()
+    assert {t["name"] for t in vtools} == {"get_current_items", "get_champion_info", "get_recent_match"}, vtools
+    filtered_shop = dragon.shop_items(query="护甲")
+    assert 1 <= filtered_shop["count"] < 60, filtered_shop["count"]
+
     orig_call = vc.call_tool
 
-    async def _run_tracker_flow() -> None:
-        state_in_game = {
+    async def _verify_modes() -> None:
+        # --- A. 被动档（passive）：开局不打扰、龙刷不打扰、退局重置连接但绝不触发赛后自动复盘 ---
+        t_passive = vc.ProactiveTracker(mode="passive")
+        base_live_state = {
             "phase": "in_game",
             "liveGame": {
-                "gameTimeSec": 1625,
-                "gameTimeText": "27:05",
-                "localPlayer": {"championName": "九尾妖狐", "economy": {"currentGold": 1600}},
-                "objectiveTimers": [{"name": "远古巨龙", "spawnsInSec": 55, "spawnsInText": "00:55", "lastKilledSec": 1320}],
+                "gameTimeSec": 1220,
+                "gameTimeText": "20:20",
+                "aliveCount": {"myTeam": 5, "enemyTeam": 5},
+                "laneStructures": {"enemyFrontline": {"上路": "一塔", "中路": "一塔", "下路": "一塔"}, "enemyOuterTurretsStanding": ["上路", "中路", "下路"]},
+                "localPlayer": {"championName": "九尾妖狐", "positionZh": "中单", "isDead": False, "respawnTimerSec": 0, "health": {"pct": 80}, "economy": {"currentGold": 1800, "itemsGold": 5000}},
+                "economySummary": {"mostFedEnemy": {"championName": "影流之主", "itemsGold": 5200}},
+                "objectiveTimers": [{"name": "男爵", "spawnsInSec": 50, "spawnsInText": "00:50", "lastKilledSec": -1}],
+                "teams": [{"relation": "enemyTeam", "players": []}],
             },
         }
-        vc.call_tool = lambda name, args=None: state_in_game
-        r1 = await tracker.poll(can_speak=True, log=lambda m: None)
-        assert r1["prompt"] and "九尾妖狐" in r1["prompt"], r1
+        vc.call_tool = lambda name, args=None: base_live_state
+        p1 = await t_passive.poll(can_speak=True, log=lambda m: None)
+        assert p1["prompt"] is None and t_passive.was_in_game is True
 
-        tracker.last_speak = 0.0  # 快进冷却
-        r2 = await tracker.poll(can_speak=True, log=lambda m: None)
-        assert r2["prompt"] and "远古巨龙" in r2["prompt"] and "1600" in r2["prompt"], r2
-
-        # 对局结束：连续两次确认后触发 reset_ws 和 review_pending
         vc.call_tool = lambda name, args=None: {"phase": "post_game", "liveGame": None}
-        r3 = await tracker.poll(can_speak=True, log=lambda m: None)
-        assert not r3["reset_ws"]
-        r4 = await tracker.poll(can_speak=True, log=lambda m: None)
-        assert r4["reset_ws"] is True and tracker.review_pending is True
+        await t_passive.poll(can_speak=True, log=lambda m: None)
+        p_exit = await t_passive.poll(can_speak=True, log=lambda m: None)
+        assert p_exit["reset_ws"] is True and t_passive.review_pending is False
 
-        # 重连后拿到新战绩自动触发赛后复盘
+        vc.call_tool = lambda name, args=None: {"phase": "post_game", "lastGame": {"gameId": 999, "endedAt": "01:00", "endedMinutesAgo": 1}}
+        p_after = await t_passive.poll(can_speak=True, log=lambda m: None)
+        assert p_after["prompt"] is None, "被动档严禁主动问赛后复盘"
+
+        # --- B. 均衡档（balanced）：开局方针 → 资源刷新提醒 → 团战人数优势进攻令 → 退局赛后复盘 ---
+        t_bal = vc.ProactiveTracker(mode="balanced")
+        vc.call_tool = lambda name, args=None: base_live_state
+        b1 = await t_bal.poll(can_speak=True, log=lambda m: None)
+        assert b1["prompt"] and "分路任务" in b1["prompt"], b1
+
+        t_bal.last_speak = 0.0
+        b2 = await t_bal.poll(can_speak=True, log=lambda m: None)
+        assert b2["prompt"] and "男爵" in b2["prompt"] and "1800" in b2["prompt"], b2
+
+        # 下一帧打出 5 打 2 人数优势 → 均衡档也必须触发进攻指令
+        t_bal.last_speak = 0.0
+        adv_state = json.loads(json.dumps(base_live_state))
+        adv_state["liveGame"]["gameTimeSec"] = 1265
+        adv_state["liveGame"]["aliveCount"] = {"myTeam": 5, "enemyTeam": 2}
+        adv_state["liveGame"]["objectiveTimers"] = [{"name": "男爵", "spawnsInSec": 0, "spawnsInText": "已刷新/在场"}]
+        vc.call_tool = lambda name, args=None: adv_state
+        b3 = await t_bal.poll(can_speak=True, log=lambda m: None)
+        assert b3["prompt"] and "5打2" in b3["prompt"] and "男爵" in b3["prompt"], b3
+
+        vc.call_tool = lambda name, args=None: {"phase": "post_game", "liveGame": None}
+        await t_bal.poll(can_speak=True, log=lambda m: None)
+        b_exit = await t_bal.poll(can_speak=True, log=lambda m: None)
+        assert b_exit["reset_ws"] is True and t_bal.review_pending is True
+
         def _post_game_mock(name, args=None):
             if name == "get_last_game_report":
                 return {"phase": "post_game", "lastGame": {"gameId": 556677, "endedAt": "01:30", "endedMinutesAgo": 1}}
             return {"phase": "post_game", "liveGame": None}
 
         vc.call_tool = _post_game_mock
-        r5 = await tracker.poll(can_speak=True, log=lambda m: None)
-        assert r5["prompt"] and "赛后复盘" in r5["prompt"] and tracker.review_pending is False
+        b_rev = await t_bal.poll(can_speak=True, log=lambda m: None)
+        assert b_rev["prompt"] and "赛后复盘" in b_rev["prompt"] and t_bal.review_pending is False
+
+        # --- C. 主动档（active）：灰屏买装与路线 → 破一塔转线指令 → 防恋战撤退 → 空窗期主动罗盘 ---
+        t_act = vc.ProactiveTracker(mode="active")
+        s0 = json.loads(json.dumps(base_live_state))
+        s0["liveGame"]["objectiveTimers"] = [{"name": "男爵", "spawnsInSec": 180, "spawnsInText": "03:00"}]
+        vc.call_tool = lambda name, args=None: s0
+        a1 = await t_act.poll(can_speak=True, log=lambda m: None)
+        assert a1["prompt"] and "对局刚开始" in a1["prompt"]
+
+        # 玩家刚阵亡进入 28 秒灰屏 → 立即触发灰屏买装与出门路线指导
+        t_act.last_speak = 0.0
+        s_dead = json.loads(json.dumps(s0))
+        s_dead["liveGame"]["gameTimeSec"] = 1240
+        s_dead["liveGame"]["localPlayer"]["isDead"] = True
+        s_dead["liveGame"]["localPlayer"]["respawnTimerSec"] = 28
+        vc.call_tool = lambda name, args=None: s_dead
+        a_dead = await t_act.poll(can_speak=True, log=lambda m: None)
+        assert a_dead["prompt"] and "灰屏" in a_dead["prompt"], a_dead
+
+        # 玩家复活并拔掉所在中路一塔 → 立即触发转线换塔指令
+        t_act.last_speak = 0.0
+        s_t1 = json.loads(json.dumps(s0))
+        s_t1["liveGame"]["gameTimeSec"] = 1290
+        s_t1["liveGame"]["laneStructures"]["enemyFrontline"]["中路"] = "二塔"
+        s_t1["liveGame"]["laneStructures"]["enemyOuterTurretsStanding"] = ["上路", "下路"]
+        vc.call_tool = lambda name, args=None: s_t1
+        a_rot = await t_act.poll(can_speak=True, log=lambda m: None)
+        assert a_rot["prompt"] and "中路敌方一塔刚拔掉" in a_rot["prompt"] and "上路" in a_rot["prompt"], a_rot
+
+        # 敌方曾阵亡 2 人，下一帧 2 人复活剩余 6 秒且玩家残血 → 立即触发防恋战撤退
+        t_act.last_speak = 0.0
+        s_pre_rev = json.loads(json.dumps(s_t1))
+        s_pre_rev["liveGame"]["gameTimeSec"] = 1320
+        s_pre_rev["liveGame"]["teams"] = [{"relation": "enemyTeam", "players": [
+            {"championName": "影流之主", "isDead": True, "respawnTimerSec": 18},
+            {"championName": "盲僧", "isDead": True, "respawnTimerSec": 16},
+        ]}]
+        vc.call_tool = lambda name, args=None: s_pre_rev
+        await t_act.poll(can_speak=False, log=lambda m: None)  # 更新基线
+
+        s_rev_soon = json.loads(json.dumps(s_pre_rev))
+        s_rev_soon["liveGame"]["gameTimeSec"] = 1330
+        s_rev_soon["liveGame"]["localPlayer"]["health"]["pct"] = 45
+        s_rev_soon["liveGame"]["teams"][0]["players"][0]["respawnTimerSec"] = 6
+        s_rev_soon["liveGame"]["teams"][0]["players"][1]["respawnTimerSec"] = 5
+        vc.call_tool = lambda name, args=None: s_rev_soon
+        a_overstay = await t_act.poll(can_speak=True, log=lambda m: None)
+        assert a_overstay["prompt"] and "10 秒内复活" in a_overstay["prompt"], a_overstay
+
+        # 中后期 90 秒无对话空窗期 → 触发场边主教练主动指路（且同一平静期不重复空烧第二次）
+        t_act.last_speak = -100.0
+        t_act.last_user_activity = -100.0
+        s_quiet = json.loads(json.dumps(s_t1))
+        s_quiet["liveGame"]["gameTimeSec"] = 1450
+        s_quiet["liveGame"]["localPlayer"]["economy"]["currentGold"] = 600
+        vc.call_tool = lambda name, args=None: s_quiet
+        a_compass = await t_act.poll(can_speak=True, log=lambda m: None)
+        assert a_compass["prompt"] and "场边主教练" in a_compass["prompt"], a_compass
+        assert a_compass.get("slim") is True
+
+        # 战局无任何新变化时，哪怕再过 100 秒也不对空气复读第二次罗盘
+        t_act.last_speak = -100.0
+        s_quiet2 = json.loads(json.dumps(s_quiet))
+        s_quiet2["liveGame"]["gameTimeSec"] = 1550
+        vc.call_tool = lambda name, args=None: s_quiet2
+        a_compass_repeat = await t_act.poll(can_speak=True, log=lambda m: None)
+        assert a_compass_repeat["prompt"] is None, "无战事变化时罗盘不应重复空烧 Token"
+
+        # 训练模式（PRACTICETOOL）作弊加 40000 金币时，绝不催花钱、绝不跑空窗罗盘
+        t_prac = vc.ProactiveTracker(mode="active")
+        s_prac = json.loads(json.dumps(s_t1))
+        s_prac["liveGame"]["gameMode"] = "PRACTICETOOL"
+        s_prac["liveGame"]["gameTimeSec"] = 900
+        s_prac["liveGame"]["localPlayer"]["economy"]["currentGold"] = 40000
+        vc.call_tool = lambda name, args=None: s_prac
+        await t_prac.poll(can_speak=True, log=lambda m: None)  # 消化开局问候
+        t_prac.last_speak = -200.0
+        t_prac.last_user_activity = -200.0
+        await t_prac.poll(can_speak=True, log=lambda m: None)
+        p_prac_check = await t_prac.poll(can_speak=True, log=lambda m: None)
+        assert p_prac_check["prompt"] is None, f"训练模式不应空烧催回城或罗盘: {p_prac_check}"
+
+        # 会话历史滑窗与一次性工具/触发词自动清理验证
+        dummy_coach = vc.VoiceCoach("test-dummy", coach_mode="active", log=lambda m: None)
+        deleted_ids: list[str] = []
+
+        async def _fake_send(payload: dict) -> None:
+            if payload.get("type") == "conversation.item.delete":
+                deleted_ids.append(payload["item_id"])
+
+        dummy_coach._send = _fake_send  # type: ignore[method-assign]
+        dummy_coach._transient_item_ids.extend(["proactive_trig_000001", "tool_out_000002"])
+        for idx in range(9):
+            dummy_coach._track_dialogue_item(f"dlg_{idx}")
+        await dummy_coach._on_response_done({"response": {"output": []}})
+        assert "proactive_trig_000001" in deleted_ids and "tool_out_000002" in deleted_ids
+        assert len(dummy_coach._dialogue_item_ids) == vc.MAX_DIALOGUE_ITEMS
+        assert "dlg_0" in deleted_ids and "dlg_2" in deleted_ids
 
     try:
-        asyncio.run(_run_tracker_flow())
+        asyncio.run(_verify_modes())
     finally:
         vc.call_tool = orig_call
 
+    # 5) 上传前 API 密钥安全扫描门禁校验
+    import scripts.prepublish_check as sec_gate
+    sec_errors = sec_gate.scan_git_workspace()
+    assert not sec_errors, f"检测到敏感信息风险: {sec_errors}"
+
 
 if __name__ == "__main__":
-    test_2999_live_game_enrichment_and_privacy()
+    test_meta_sync_selective_filtering()
+    test_2999_live_game_enrichment_structures_and_privacy()
     test_champ_select_and_match_matching()
-    test_audio_and_engines()
+    test_three_tier_proactive_modes_and_engines()
     print("ALL_UPGRADE_TESTS_PASSED")

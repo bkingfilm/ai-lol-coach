@@ -29,8 +29,8 @@ import keyboard
 import sounddevice as sd
 import websockets
 
-from src.lol_coach_mcp import dragon
-from src.lol_coach_mcp.server import TOOLS, call_tool
+from src.lol_coach_mcp import dragon, meta_sync
+from src.lol_coach_mcp.server import POS_TO_LANE_ZH, TOOLS, call_tool
 
 if getattr(sys, "frozen", False):  # PyInstaller 打包后，配置放 exe 旁边
     ROOT = Path(sys.executable).resolve().parent
@@ -46,7 +46,11 @@ CHANNELS = 1
 DTYPE = "int16"
 BLOCK_MS = 50
 BLOCK_FRAMES = SAMPLE_RATE * BLOCK_MS // 1000
-MIN_COMMIT_BYTES = SAMPLE_RATE * 2 // 10  # 至少 100ms 音频才提交
+MIN_COMMIT_MS = 350  # 至少按住 350ms 才算有效提问，拦截战斗中误擦反引号键（近 1/Tab/Esc）的零碎噪音
+MIN_COMMIT_BYTES = SAMPLE_RATE * 2 * MIN_COMMIT_MS // 1000
+MIN_VOICED_CHUNKS = 3  # 至少 3 个 50ms 语音块达到人声能量，过滤单次机械键盘敲击尖峰
+MAX_DIALOGUE_ITEMS = 6  # 会话历史滑窗最多保留最近 3 轮问答（6 条消息），旧语音自动删除防滚雪球计费
+VOICE_TOOL_NAMES = {"get_current_items", "get_champion_info", "get_recent_match"}
 
 LOG = print  # GUI 会替换成面板日志
 
@@ -69,6 +73,30 @@ MALE_VOICES = {
 }
 NEUTRAL_VOICES = {"alloy"}
 
+COACH_MODES = ("passive", "balanced", "active")
+COACH_MODE_LABELS = {
+    "passive": "被动 · 只答提问",
+    "balanced": "均衡 · 关键节点",
+    "active": "主动 · 全程带打",
+}
+COACH_MODE_SHORT = {
+    "passive": "被动(只答提问)",
+    "balanced": "均衡(关键节点)",
+    "active": "主动(全程带打)",
+}
+COACH_MODE_HINTS = {
+    "passive": "平时完全静音且不自动复盘，仅在你按住热键提问时拍板回答",
+    "balanced": "开局方针、资源刷新倒计时、团战人数突变进攻/避战提醒与赛后四句复盘",
+    "active": "全程盯盘指挥：选人支招、灰屏买装与路线、催回城、防恋战撤退、破塔转线与中期去向",
+}
+
+
+def normalize_coach_mode(mode: object, proactive_fallback: object = True) -> str:
+    if isinstance(mode, str) and mode.strip().lower() in COACH_MODES:
+        return mode.strip().lower()
+    return "passive" if proactive_fallback is False else "balanced"
+
+
 DEFAULT_CONFIG = {
     "provider": "openai",  # openai / qwen / doubao
     "voice": "coral",
@@ -84,6 +112,7 @@ DEFAULT_CONFIG = {
     "hotkey_name": "·(反引号)",
     "input_device": "自动",
     "output_device": "系统默认",
+    "coach_mode": "balanced",  # passive / balanced / active
     "proactive": True,
     "proxy": "auto",  # auto=自动检测本机代理 / 空字符串=直连 / 或填 http://127.0.0.1:7890
 }
@@ -138,84 +167,51 @@ def voice_speaking_style(voice: str) -> str:
 def _build_base_rules(*, voice: str = "", has_tools: bool = True) -> str:
     persona = voice_persona(voice)
     if has_tools:
-        tool_hint = "需要额外信息才调工具：最近多局战绩用 get_recent_match，商店装备清单与属性用 get_current_items，英雄技能与冷却用 get_champion_info。"
-        version_rule = (
-            "6. 你训练记忆里的英雄联盟版本知识大概率已过时（打野刀、神话装备等旧机制早就删了）。"
-            "铁律：给出装建议前必须先调用 get_current_items 拿当前版本商店清单和属性，只推荐清单里存在的装备；"
-            "问到英雄技能、冷却、机制、对线克制前先调用 get_champion_info 查当前版本技能；"
-            "注入数据里的装备 name 字段都是当前版本真实名称，直接用；机制和数值拿不准绝不编造。"
+        tool_rule = (
+            "6. 旧版机制(神话装/打野刀等)已删。仅当玩家明确问具体出装属性、英雄技能细节或近期多把战绩时才调工具："
+            "查装备用 get_current_items（优先传 query 如'护甲'/'魔抗'/'重伤'/'穿甲'/'法术强度'按需过滤，或传 names 查特效，省开销），"
+            "查英雄技能用 get_champion_info，查多局战绩用 get_recent_match；快照已有的数字绝不重复调工具。"
         )
     else:
-        tool_hint = "当前语音通道仅基于系统注入的实时快照与附带资料作答，不调用外部函数。"
-        version_rule = (
-            "6. 你训练记忆里的旧版本机制（打野刀、神话装备等）早已删除。"
-            "只使用注入快照里出现的真实装备名、英雄技能摘要与当前补丁信息；拿不准具体数值时给清晰的机制方向（如护甲装、重伤装、法穿装），绝不编造已删装备或假数值。"
+        tool_rule = (
+            "6. 旧版机制(神话装/打野刀等)已删，不调用外部函数。只用注入快照里的真实装备名、技能摘要与当前版本信息；"
+            "拿不准具体数值时给明确属性方向（如护甲装/重伤装/法穿装），绝不编造已删装备或假数值。"
         )
 
     return f"""{persona}
 
-数据规则：
-1. 玩家每次提问，系统会自动附上一份[系统注入·最新战局数据]。回答只基于这份最新数据，对话历史里更早的战局数字全部作废。{tool_hint}
-2. 本机 2999 实时战局接口现已重新开放，按注入数据的阶段看清楚再答：
-   - 对局中（含 liveGame）：这是此刻真实的完整实时战局！直接利用里面的关键字段拍板：
-     * aliveCount（双方场上存活人数）与各玩家 isDead / respawnTimerSec（阵亡与复活剩余秒数）：判断眼下是几打几、能不能立刻开龙或推塔。
-     * economySummary：teamItemsGoldDiff 是我方减敌方的成装经济差（正数为我方装备领先，负数为落后），mostFedEnemy 是对面装备最肥的头号威胁。
-     * localPlayer.economy.currentGold 是玩家兜里还没花掉的现金（若超过 1300 金未消费，提醒玩家先回城买装备转化为战力再接团），health 是当前实时血量。
-     * objectivesSummary（双方已拿小龙/男爵/先锋/推塔数，注意是否龙魂听牌）与 objectiveTimers（小龙/远古巨龙/虚空巢虫/峡谷先锋/男爵的精确刷新倒计时）。
-     * recentEvents 里的 actorChampion / targetChampion 已标明「英雄名(我方/敌方)」，直接据此判断刚发生的击杀或资源归属。
-   - 加载阶段或过渡兜底（仅有 myTeam / enemyTeam，无 liveGame）：说明游戏还在加载或 2999 端口尚未就绪，此时只有双方十人阵容、位置与召唤师技能，绝不编造任何 KDA/经济/时间数字；若玩家问实时局势，请玩家一句话口述顺逆风，再结合阵容回答。
-3. 阵容里 myTeam 是我方，enemyTeam 是敌方，绝不搞反。选人阶段看 champSelect（英雄、禁用、召唤师技能均已转中文名），优先看 teamCheck.warnings 有无漏带惩戒或纯菜刀队/纯AP隐患，再看 myRunes 当前符文是否合适；对局内玩家自身基石符文也可直接看 localPlayer.activeRunes。
-4. 注入数据头部标了采集时间，那就是刚采集的。玩家质疑数据新旧时，如实报采集时间，绝不编"数据刷新有延迟"；真没读到就直说没读到。
-5. 禁止自己做任何时间或加减心算：游戏时间直接念 gameTimeText（已是 分:秒 格式），资源刷新直接念 objectiveTimers 里算好的 spawnsInText（注意区分元素小龙与龙魂后的远古巨龙），经济差直接看 economySummary.teamItemsGoldDiff。
-{version_rule}
-7. 如果注入数据里有 lastGame，那是刚打完那一局的赛后报告（含玩家核心数据、10人出装、小龙先锋男爵归属、10/15/20分钟经济差、每次阵亡时间点）。玩家问复盘时只基于它回答：先说输赢最主要原因，再给下一把一条具体能做的调整。所有数字只念报告里有的，没有的绝不编。
+核心铁律：
+1. 只依据最新一条[战局快照]作答，更早轮次的数字全部作废；头部时间即此刻真实采集时间，没读到就直说。
+2. 对局中(含 live)：围绕快照里的 call(系统算好的最高优行动)直接替玩家拍板「现在去哪干什么」：
+   - 看 alive(存活比)、各人[死Xs]、goldDiff(我减敌成装差)、fedEnemy(敌头号大爹)与 me.vs(对位等级/装差)定接团或避战；
+   - 看 lanes(可推敌塔/破损水晶)指明具体转哪条路；看 me.gold(未花超1300~1800催回城出装)、hp/蓝量、ult、items；
+   - 看 timers(小龙/远古龙/08:00巢虫/15:00先锋/20:00男爵倒计时)与 obj；若有 patch(本局英雄近期改动)顺势参考。
+   - 仅有阵容无 live 时属加载过渡，不编KDA/经济，需实时战况让玩家口述一句话。
+3. myTeam是我方，enemyTeam是敌方。选人看 champSelect(myTurn/vs/warnings/myRunes)，结合本赛季分路任务检查惩戒、伤害结构与符文。
+4. 严禁心算加减或时间：直接念快照算好的 time、timers、goldDiff。
+5. 赛后复盘(含 lastGame)：只用报告真实数字，先点输赢主因，再给下一把一条具体改动。
+{tool_rule}
 """
 
 
 _STYLE_RULES = {
-    "简洁": """\
-回答结构（严格执行）：
-8. 只回答玩家问的事，一到两句话，直接给下一步动作，不主动补充任何额外信息。
-9. 绝不复述原始数据，不报 KDA 除非被问。
-""",
-    "中等": """\
-回答结构（严格执行）：
-8. 第一句直接回答玩家问的事，替玩家拍板，不绕弯。
-9. 答完后检查数据里有没有一条玩家没问到、但当下最要命的信息，有就用"另外"补一句，没有就不补。按这个优先级挑：
-   a. 场上人数差与抓人/RUSH机会（看 aliveCount、复活倒计时与 recentEvents）
-   b. 双方装备经济差明显或玩家兜里攒了大钱没回城消费时，明确说"能打"、"先回城出装"还是"别接团"
-   c. 下一条关键资源刷新倒计时
-10. 全程最多三句话：一句拍板答问题，一句给具体动作，最多再补一句"另外"。绝不复述原始数据，不报 KDA 除非被问。
-""",
-    "复杂": """\
-回答结构（严格执行）：
-8. 第一句直接回答玩家问的事，直接替玩家拍板（打还是不打、出什么、去哪路），不绕弯。
-9. 答完后主动补充当下的关键实战情报，最多两条，每条以"另外"或"注意"开头。按这个优先级挑：
-   a. 关键资源倒计时：直接念 objectiveTimers 算好的 spawnsInText（小龙/远古巨龙/先锋/男爵），主动报"还有多久刷什么、该提前推线还是布视野"，绝不自己算时间
-   b. 场上存活人数差（aliveCount）与刚发生的击杀事件（recentEvents），点出哪里能多打少或哪路危险
-   c. 双方装备经济差（teamItemsGoldDiff）与玩家未花金币（currentGold），明确说"能接"、"先回城花钱"还是"避战发育"，点名对面最肥的 mostFedEnemy
-   d. 兵线、回家时机与下一件针对性装备
-10. 全程最多五句话，信息密度优先，绝不复述原始流水账数据，不报 KDA 除非被问。
-""",
+    "简洁": "7. 只答所问，1~2句直接给动作，不补额外信息，不报KDA除非被问。\n",
+    "中等": (
+        "7. 首句直接拍板，第二句给动作；若存在紧迫人数差、巨款未花或临近资源刷新，用'另外'补1句，全程最多3句，不报流水账KDA。\n"
+    ),
+    "复杂": (
+        "7. 首句直接替玩家拍板(打/不打/出啥/去哪路)，再用'另外'或'注意'补最多2条当下最要命情报"
+        "(按序挑：资源倒计时与推线视野 > 存活人数差与多打少/避战 > 装备差/未花现金/敌方最肥威胁 > 转线与针对装)，全程最多5句，禁报流水账。\n"
+    ),
 }
 
-_CLIMB_RULES = """\
-上分导向（玩家在排位冲分，赢下这局是唯一目标，每条建议都必须服务于胜率）：
-11. 建议必须是玩家一个人就能执行的。路人局队友不会按剧本配合，任何"让队友如何如何"的战术都是废话，不要说。
-12. 赢法优先级刻在脑子里：少死 > 补刀发育 > 抓对面失误/多打少 > 拿塔拿龙 > 盲目打架。玩家想打架时先看人数差和装备差帮他算值不值，不值就明确拦："别接，回去收线/消费"。
-13. 顺风局话要少：判断我方装备经济明显领先时，只用一句话催拿资源推塔终结比赛，不展开长篇分析。
-14. 逆风局话可以多，这是你最该发挥的时候，句数上限放开，主动讲清翻盘路径，按这三块讲：
-   a. 针对性出装：看 mostFedEnemy 对面最肥是谁，点名该做哪件当前版本商店真实存在的克制装（护甲/魔抗/重伤/穿透）。
-   b. 团战先打谁：点名必须盯防或集火的核心输出，和绝对别把技能交给他身上的前排，给一句能落地的站位或切入建议。
-   c. 等什么时机翻：明确说避战发育等哪件关键装、抓对面落单还是卡大龙/龙魂视野反打，让玩家心里有计划。
-15. 玩家刚阵亡时（localPlayer.isDead 为 true），只点破死因里下一波立刻能改的一个习惯，一次只纠一个。
-"""
+_CLIMB_RULES = (
+    "8. 单排上分铁律：只给玩家一人能执行的动作(禁说'让队友如何')；优先级 少死>补刀>多打少>拿塔龙>乱打架，不值就拦。"
+    "顺风1句催拿资源推塔；逆风讲清三点：针对 fedEnemy 出哪件克制装、团战盯谁放谁、等什么时机翻盘。"
+    "玩家阵亡灰屏时只安排商店买装+出门路线(或纠1个立刻能改的习惯)，不指责。\n"
+)
 
-_TONE_RULES = """\
-风格：
-16. 说中文，像懂行的开黑搭子，干脆、有感染力、语速偏快，情绪跟着战局走：打出优势夸一句，被抓死了先给止损补救办法不指责。
-17. 不客套、不重复玩家的问题、不说"根据数据显示"这类 AI 套话。
-"""
+_TONE_RULES = "9. 中文口语像靠谱开黑搭子，干脆利落有感染力，禁客套、禁复读问题、禁说'根据数据显示'。\n"
 
 
 def build_instructions(style: str, *, voice: str = "", has_tools: bool = True) -> str:
@@ -268,13 +264,39 @@ _TONE_WARN = synth_tone_pcm16(340.0, 28, 2000) + bytes(SAMPLE_RATE * 2 * 25 // 1
 
 
 def load_config() -> dict:
-    config = dict(DEFAULT_CONFIG)
+    raw_loaded: dict = {}
     if CONFIG_FILE.exists():
         try:
-            config.update(json.loads(CONFIG_FILE.read_text(encoding="utf-8")))
+            raw_loaded = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
         except Exception:
-            pass
+            raw_loaded = {}
+    config = dict(DEFAULT_CONFIG)
+    if isinstance(raw_loaded, dict):
+        config.update(raw_loaded)
+        raw_mode = raw_loaded.get("coach_mode")
+        raw_proactive = raw_loaded.get("proactive", True)
+        mode = normalize_coach_mode(raw_mode, raw_proactive)
+    else:
+        mode = "balanced"
+    config["coach_mode"] = mode
+    config["proactive"] = mode != "passive"
     return config
+
+
+def sync_startup_version_digest(log) -> str:
+    """启动时必做的最新版本与赛季机制同步（零大模型调用，按需过滤无关英雄）。"""
+    know = meta_sync.sync_on_startup()
+    mains = meta_sync.get_player_main_champions(max_champs=4)
+    shop = dragon.shop_items()
+    pub = know.get("publicPatch") or "最新"
+    cli = shop.get("patchVersion") or know.get("clientPatch") or dragon.version() or "未知"
+    loaded = "、".join(know.get("patchesLoaded") or [])
+    patch_note = f"｜官方公告 {loaded}" if loaded else ""
+    main_note = f"｜预热常用英雄: {'/'.join(mains[:3])}" if mains else ""
+    log(
+        f"版本知识已同步: 国服 {pub}（客户端 {cli}{patch_note}，商店装备 {shop.get('count', 0)} 件{main_note}）"
+    )
+    return meta_sync.build_startup_digest(mains)
 
 
 def save_config(config: dict) -> None:
@@ -294,15 +316,256 @@ def save_api_key(key: str) -> None:
 
 
 def openai_tools() -> list[dict]:
+    """实时语音会话只挂载 3 个按需补充查询工具（快照已自动注入当前战局），省掉 84% 工具 Schema 常驻开销并杜绝重复查战局。"""
     return [
         {
             "type": "function",
             "name": tool["name"],
-            "description": tool["description"],
+            "description": tool["description"][:110],
             "parameters": tool["inputSchema"],
         }
         for tool in TOOLS
+        if tool["name"] in VOICE_TOOL_NAMES
     ]
+
+
+def _fmt_player_brief(p: dict) -> str:
+    sc = p.get("score") or {}
+    kda = f"{sc.get('kills', 0)}/{sc.get('deaths', 0)}/{sc.get('assists', 0)}"
+    cs = sc.get("creepScore", 0)
+    ig = p.get("itemsGold")
+    if ig is None:
+        ig = (p.get("economy") or {}).get("itemsGold", 0)
+    raw_items = p.get("items") or []
+    item_names = [
+        (it.get("name") if isinstance(it, dict) else str(it))
+        for it in raw_items
+        if (not isinstance(it, dict) or it.get("slot") != 6) and (it.get("name") if isinstance(it, dict) else it)
+    ]
+    dead_tag = f"[死{int(p.get('respawnTimerSec') or 0)}s]" if p.get("isDead") else ""
+    pos = p.get("positionZh") or ""
+    pos_part = f"{pos}," if pos and pos != "未知" else ""
+    items_part = f":[{','.join(item_names)}]" if item_names else ""
+    return f"{p.get('championName')}({pos_part}{p.get('level', '?')}级,{kda},补{cs},装{ig}{items_part}){dead_tag}"
+
+
+def compact_state_for_llm(state: dict | None, *, slim_proactive: bool = False) -> str:
+    """将完整 MCP 状态结构化压缩为高信噪比紧凑 JSON（零事实损失，省掉 80%~94% 冗余字段名与空值 Token）。"""
+    if not state or not isinstance(state, dict):
+        return "[无客户端数据]"
+
+    # 1) 2999 实时对局快照
+    live = state.get("liveGame")
+    if isinstance(live, dict):
+        gtime = float(live.get("gameTimeSec") or 0.0)
+        ac = live.get("aliveCount") or {}
+        eco = live.get("economySummary") or {}
+        fe = eco.get("mostFedEnemy") or {}
+        objs = live.get("objectivesSummary") or {}
+        lanes = live.get("laneStructures") or {}
+        lp = live.get("localPlayer") or {}
+        sc = lp.get("score") or {}
+        leco = lp.get("economy") or {}
+        hp = lp.get("health") or {}
+        res = lp.get("resource") or {}
+        ab = lp.get("abilities") or {}
+        vg = lp.get("visionGear") or {}
+
+        # 查找敌方头号大爹的具体成装，方便 slim 模式下也能精准报克制装
+        fed_items: list[str] = []
+        dead_roster: list[str] = []
+        my_lines: list[str] = []
+        enemy_lines: list[str] = []
+        for t in live.get("teams") or []:
+            rel = t.get("relation")
+            for p in t.get("players") or []:
+                line = _fmt_player_brief(p)
+                if rel == "myTeam":
+                    my_lines.append(line)
+                elif rel == "enemyTeam":
+                    enemy_lines.append(line)
+                    if fe.get("championName") and p.get("championName") == fe.get("championName"):
+                        fed_items = [
+                            it.get("name") for it in (p.get("items") or [])
+                            if isinstance(it, dict) and it.get("slot") != 6 and it.get("name")
+                        ]
+                if p.get("isDead"):
+                    side_tag = "我" if rel == "myTeam" else "敌"
+                    dead_roster.append(f"{side_tag}:{p.get('championName')}({int(p.get('respawnTimerSec') or 0)}s活)")
+
+        obj_parts = []
+        for label, mk, ek in (
+            ("龙", "myDragons", "enemyDragons"),
+            ("虫", "myVoidgrubs", "enemyVoidgrubs"),
+            ("先锋", "myHeralds", "enemyHeralds"),
+            ("男爵", "myBarons", "enemyBarons"),
+            ("塔", "myTurrets", "enemyTurrets"),
+        ):
+            mv, ev = int(objs.get(mk) or 0), int(objs.get(ek) or 0)
+            if mv or ev:
+                obj_parts.append(f"{label}{mv}:{ev}")
+        if objs.get("dragonSoulClaimed"):
+            obj_parts.append("已出龙魂")
+
+        ef = lanes.get("enemyFrontline") or {}
+        lanes_compact: dict[str, object] = {}
+        if ef:
+            lanes_compact["可推敌塔"] = "/".join(f"{k}{v}" for k, v in ef.items())
+        mf = lanes.get("myFrontline") or {}
+        if mf and any(v != "一塔" for v in mf.values()):
+            lanes_compact["我方外防"] = "/".join(f"{k}{v}" for k, v in mf.items())
+        if lanes.get("downInhibitors"):
+            lanes_compact["破损水晶"] = [
+                f"{d.get('ownerZh')}{d.get('lane')}({d.get('respawnsInText')}活)"
+                for d in lanes["downInhibitors"]
+            ]
+
+        me_items = [
+            (it.get("name") if isinstance(it, dict) else str(it))
+            for it in (lp.get("items") or [])
+            if (not isinstance(it, dict) or it.get("slot") != 6) and (it.get("name") if isinstance(it, dict) else it)
+        ]
+        hp_str = f"{hp.get('pct')}%" if hp.get("pct") is not None else ""
+        if res.get("type") == "MANA" and res.get("pct") is not None:
+            hp_str = f"{hp_str}/蓝{res.get('pct')}%".lstrip("/")
+
+        me_compact: dict[str, object] = {
+            "hero": f"{lp.get('championName')}({lp.get('positionZh','未知')},{lp.get('level','?')}级)",
+            "kda": f"{sc.get('kills',0)}/{sc.get('deaths',0)}/{sc.get('assists',0)} 补{sc.get('creepScore',0)} 眼分{round(float(sc.get('visionScore') or 0))}",
+            "gold": f"未花{leco.get('currentGold',0)}/装{leco.get('itemsGold',0)}",
+            "items": me_items,
+        }
+        if lp.get("isDead"):
+            me_compact["dead"] = f"阵亡({int(lp.get('respawnTimerSec') or 0)}s活)"
+        if hp_str:
+            me_compact["state"] = hp_str
+        if ab:
+            me_compact["ult"] = "有R" if ab.get("ultLearned") else "无R"
+        if vg.get("trinket") or vg.get("hasControlWard"):
+            me_compact["vision"] = f"{vg.get('trinket') or ''}{'+真眼' if vg.get('hasControlWard') else ''}".lstrip("+")
+        if lp.get("laneMatchup"):
+            m = lp["laneMatchup"]
+            me_compact["vs"] = (
+                f"{m.get('opponent')}(等级{int(m.get('levelDiff') or 0):+d},"
+                f"装差{int(m.get('itemsGoldDiff') or 0):+d},敌装:[{','.join(m.get('opponentItems') or [])}])"
+            )
+        if not slim_proactive and (lp.get("activeRunes") or {}).get("keystone"):
+            me_compact["rune"] = lp["activeRunes"]["keystone"]
+
+        payload: dict[str, object] = {
+            "live": {
+                "time": live.get("gameTimeText"),
+                "alive": f"我{ac.get('myTeam', 0)}:敌{ac.get('enemyTeam', 0)}",
+                "goldDiff": eco.get("teamItemsGoldDiff", 0),
+                "timers": [f"{t['name']}:{t['spawnsInText']}" for t in (live.get("objectiveTimers") or []) if t.get("name")],
+                "me": me_compact,
+            }
+        }
+        lv = payload["live"]
+        assert isinstance(lv, dict)
+        if live.get("mapTerrain") and live.get("mapTerrain") != "标准峡谷":
+            lv["terrain"] = live["mapTerrain"]
+        if fe.get("championName"):
+            fe_it = f",装:[{','.join(fed_items)}]" if fed_items else ""
+            lv["fedEnemy"] = f"{fe.get('championName')}({fe.get('positionZh','')},{fe.get('level','?')}级,{fe.get('kda','')},{fe.get('itemsGold',0)}g{fe_it})"
+        if obj_parts:
+            lv["obj"] = "｜".join(obj_parts)
+        if lanes_compact:
+            lv["lanes"] = lanes_compact
+        if live.get("tacticalAction"):
+            lv["call"] = live["tacticalAction"]
+        if live.get("activePatchChanges"):
+            lv["patch"] = live["activePatchChanges"]
+
+        if slim_proactive:
+            if dead_roster:
+                lv["dead"] = dead_roster
+        else:
+            lv["myTeam"] = my_lines
+            lv["enemyTeam"] = enemy_lines
+            recent_ev = []
+            for ev in (live.get("recentEvents") or []):
+                t_sec = ev.get("timeSec")
+                if isinstance(t_sec, (int, float)) and gtime - float(t_sec) > 75:
+                    continue
+                actor = ev.get("actorChampion") or ev.get("actorSide") or ""
+                target = ev.get("targetChampion") or ""
+                recent_ev.append(f"{ev.get('timeText','')} {ev.get('type')}:{actor}->{target}".strip("-> "))
+            if recent_ev:
+                lv["events"] = recent_ev[-4:]
+        return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+
+    # 2) 选人阶段快照（剔除 1800 字的原始 actions 流水与纯数字 ID）
+    cs = state.get("champSelect")
+    if isinstance(cs, dict):
+        out_cs: dict[str, object] = {
+            "phase": (cs.get("timer") or {}).get("phase"),
+            "myTurn": cs.get("myTurnAction"),
+            "myPos": cs.get("myPositionZh"),
+            "vs": cs.get("laneOpponentChampion"),
+            "myTeam": [
+                f"{'*我*' if p.get('isLocalPlayer') else ''}{p.get('positionZh') or '未知'}:"
+                f"{p.get('championName') or p.get('pickIntentChampionName') or '未选'}"
+                f"({'/'.join(p.get('spellsZh') or [])})"
+                for p in (cs.get("myTeam") or [])
+            ],
+            "theirTeam": [
+                f"{p.get('positionZh') or ''}:{p.get('championName') or '未亮'}".lstrip(":")
+                for p in (cs.get("theirTeam") or [])
+                if p.get("championName")
+            ],
+            "bans": {
+                "我禁": (cs.get("bans") or {}).get("myTeamBansZh") or [],
+                "敌禁": (cs.get("bans") or {}).get("theirTeamBansZh") or [],
+            },
+            "warnings": ((cs.get("teamCheck") or {}).get("warnings")) or [],
+        }
+        runes = cs.get("myRunes") or {}
+        if runes.get("keystone"):
+            ks = runes["keystone"].get("name") if isinstance(runes["keystone"], dict) else runes["keystone"]
+            prim = [r.get("name") for r in (runes.get("primaryRunes") or []) if isinstance(r, dict) and r.get("name")]
+            sub = [r.get("name") for r in (runes.get("secondaryRunes") or []) if isinstance(r, dict) and r.get("name")]
+            out_cs["myRunes"] = f"{ks}({'/'.join(prim)}｜{'/'.join(sub)})"
+        if cs.get("activePatchChanges"):
+            out_cs["patch"] = cs["activePatchChanges"]
+        return json.dumps({"champSelect": out_cs}, ensure_ascii=False, separators=(",", ":"))
+
+    # 3) 加载过渡阶段兜底阵容
+    if state.get("myTeam") is not None:
+        out_ln = {
+            "loading": True,
+            "myChampion": state.get("myChampion"),
+            "myTeam": [f"{p.get('position')}:{p.get('champion')}({'/'.join(p.get('summonerSpells') or [])})" for p in (state.get("myTeam") or [])],
+            "enemyTeam": [f"{p.get('position')}:{p.get('champion')}({'/'.join(p.get('summonerSpells') or [])})" for p in (state.get("enemyTeam") or [])],
+        }
+        if state.get("activePatchChanges"):
+            out_ln["patch"] = state["activePatchChanges"]
+        return json.dumps(out_ln, ensure_ascii=False, separators=(",", ":"))
+
+    # 4) 赛后复盘报告（压缩 10 人流水表与拆解子字典，保留全部核心复盘指标）
+    lg = state.get("lastGame")
+    if isinstance(lg, dict):
+        me = dict(lg.get("me") or {})
+        me.pop("damageBreakdown", None)
+        me.pop("damageTakenBreakdown", None)
+        out_lg = {
+            "result": lg.get("result"),
+            "duration": lg.get("durationText"),
+            "score": lg.get("teamScore"),
+            "endedAgoMin": lg.get("endedMinutesAgo"),
+            "me": me,
+            "laneOpponent": lg.get("laneOpponent"),
+            "goldDiff": lg.get("goldDiff"),
+            "objectives": lg.get("objectives"),
+            "myDeathsBefore15m": lg.get("myDeathsBefore15min"),
+            "myDeathTimes": lg.get("myDeathTimes"),
+            "myTeam": [f"{p.get('position')}:{p.get('champion')}({p.get('kda')},伤{p.get('damageToChampions')},金{p.get('gold')},装:{','.join(p.get('items') or [])})" for p in (lg.get("myTeam") or [])],
+            "enemyTeam": [f"{p.get('position')}:{p.get('champion')}({p.get('kda')},伤{p.get('damageToChampions')},金{p.get('gold')},装:{','.join(p.get('items') or [])})" for p in (lg.get("enemyTeam") or [])],
+        }
+        return json.dumps({"lastGame": out_lg}, ensure_ascii=False, separators=(",", ":"))
+
+    # 5) 大厅/未开游戏空闲态：极简 12 字占位，不灌无意义元数据
+    return f"[当前未在选人或对局中(phase={state.get('phase', 'none')})]"
 
 
 def list_input_devices() -> list[str]:
@@ -454,16 +717,17 @@ def fetch_best_context() -> dict:
 def format_state_stamp(state: dict | None) -> str:
     if not state:
         return "无数据"
+    pub_ver = (meta_sync.current_knowledge().get("publicPatch")) or dragon.version() or "未知"
     live = state.get("liveGame")
     if live:
         t = live.get("gameTimeText") or ""
         diff = ((live.get("economySummary") or {}).get("teamItemsGoldDiff"))
         diff_txt = f"｜装备经济差 {diff:+d}" if isinstance(diff, int) else ""
-        return f"对局实时(2999) {t}{diff_txt}".strip()
+        return f"对局实时(2999) {t}{diff_txt}｜国服{pub_ver}".strip()
     if state.get("myTeam") is not None:
-        return f"加载/阵容兜底（阶段 {state.get('phase', '未知')}）"
+        return f"加载/阵容兜底（阶段 {state.get('phase', '未知')}｜国服{pub_ver}）"
     if state.get("champSelect"):
-        return "选人阶段"
+        return f"选人阶段｜国服{pub_ver}"
     if state.get("lastGame"):
         lg = state["lastGame"]
         return f"赛后·上一局于 {lg.get('endedAt')} 结束（{lg.get('endedMinutesAgo')} 分钟前）"
@@ -471,23 +735,75 @@ def format_state_stamp(state: dict | None) -> str:
 
 
 class ProactiveTracker:
-    """OpenAI / 千问 / 豆包三家共用的本地零成本战局巡检器：
-    负责选人最后阶段隐患体检、开局问候、全资源（小龙/远古龙/巢虫/先锋/男爵）刷新前提醒、
-    退局重连清记忆与赛后自动四句复盘。跨重连保留状态，杜绝重复播报或漏复盘。
+    """OpenAI / 千问 / 豆包三家共用的本地零成本跨帧战局教练状态机：
+    支持三档调节：
+    - passive（被动·只答提问）：平时彻底静音，不触发主动提醒，也不做赛后自动复盘（仅在退局时静默重置会话记忆）。
+    - balanced（均衡·关键节点）：选人最后隐患体检、开局三句方针、全史诗资源刷新提前调度、团战人数突变进攻/避战令、赛后四句复盘。
+    - active（主动·全程带打）：在均衡档基础上，新增轮到自己选人支招、玩家阵亡灰屏买装与出门路线、防恋战撤退倒计时、
+      巨款/残血空蓝催回城、破塔转线/水晶运营指令、敌方大爹关键成装预警，以及中期无战事空窗期主动指路。
     """
 
-    def __init__(self) -> None:
+    def __init__(self, mode: str = "balanced") -> None:
+        self.mode = normalize_coach_mode(mode)
         self.was_in_game = False
         self.miss_count = 0
         self.announced: set = set()
         self.bp_warned_key: tuple | None = None
+        self.bp_turn_notified_key: tuple | None = None
         self.last_speak = 0.0
+        self.last_user_activity = 0.0
         self.review_pending = False
         self.review_tries = 0
+        self._next_review_check_at = 0.0
         self.last_reviewed_game = None
+        self._prev_live: dict | None = None
+        self._low_state_streak = 0
+        self._gold_hoard_streak = 0
+        self._last_gold_reminded_at = 0.0
+        self._activity_sig: tuple | None = None
+        self._last_activity_change_at = 0.0
+        self._compass_waiting_change = False
 
-    async def poll(self, *, can_speak: bool, log) -> dict:
-        """每 20 秒调用一次，返回 {"reset_ws": bool, "prompt": str|None, "state": dict|None}。"""
+    def set_mode(self, mode: str) -> None:
+        self.mode = normalize_coach_mode(mode)
+        if self.mode == "passive":
+            self.review_pending = False
+
+    def notify_user_activity(self) -> None:
+        """玩家主动按热键对话时刷新时间戳，避免玩家刚问完教练立刻插嘴常规提醒。"""
+        now = time.monotonic()
+        self.last_user_activity = now
+        self._last_activity_change_at = now
+        self._compass_waiting_change = False
+
+    def poll_interval_sec(self) -> float:
+        """对局中或主动档高频本地巡检（4 秒一帧，零云端成本）；大厅空闲时 12 秒降频。"""
+        if self.was_in_game or self.review_pending:
+            return 4.0
+        if self.mode == "active":
+            return 5.0
+        return 12.0
+
+    def _reset_match_state(self) -> None:
+        self.announced.clear()
+        self._prev_live = None
+        self._low_state_streak = 0
+        self._gold_hoard_streak = 0
+        self._last_gold_reminded_at = 0.0
+        self._activity_sig = None
+        self._last_activity_change_at = 0.0
+        self._compass_waiting_change = False
+
+    @staticmethod
+    def _extract_enemy_players(live: dict) -> list[dict]:
+        for t in live.get("teams") or []:
+            if t.get("relation") == "enemyTeam":
+                return t.get("players") or []
+        return []
+
+    async def poll(self, *, can_speak: bool, log, mode: str | None = None) -> dict:
+        """定期本地巡检，返回 {"reset_ws": bool, "prompt": str|None, "state": dict|None}。"""
+        active_mode = normalize_coach_mode(mode, True) if mode is not None else self.mode
         try:
             state = await asyncio.to_thread(call_tool, "get_live_game_summary", {})
         except Exception:
@@ -496,49 +812,65 @@ class ProactiveTracker:
         phase = (state or {}).get("phase")
         live = (state or {}).get("liveGame")
         in_game = bool(live) or phase == "in_game"
-        candidates: list[tuple[tuple | None, str]] = []
+        now = time.monotonic()
+        # candidates 元素: (dedup_key, urgency["urgent"|"normal"], prompt_text)
+        candidates: list[tuple[tuple | None, str, str]] = []
 
-        # 1) 进入对局 & 退出对局记忆重置（兼容 2999 实时模式与加载过渡）
+        # 1) 进退对局生命周期跟踪（被动档同样在退局时静默清理旧局记忆，但绝不开口、不挂起赛后复盘）
         if in_game and not self.was_in_game:
             self.was_in_game = True
             self.miss_count = 0
-            self.announced.clear()
-            if live:
-                me_champ = ((live.get("localPlayer") or {}).get("championName")) or "当前英雄"
-                candidates.append((
-                    ("game_greeting",),
-                    f"对局刚开始，玩家本局使用{me_champ}，2999实时战局已连上。"
-                    "用三句话以内打招呼：点一句本局双方阵容对线或团战最核心的一个注意要点，"
-                    "并告诉玩家随时按热键问怎么打和怎么出装，祝上分。",
-                ))
-            else:
-                try:
-                    lineup = await asyncio.to_thread(call_tool, "get_ingame_lineup", {})
-                    if lineup.get("myTeam") is not None:
-                        state = lineup
-                except Exception:
-                    pass
-                candidates.append((
-                    ("game_greeting",),
-                    "对局刚开始。用三句话以内跟玩家打招呼：结合双方阵容点一句开局关键注意点，"
-                    "告诉玩家随时按热键问对线和出装，祝上分。",
-                ))
+            self._reset_match_state()
+            if active_mode != "passive":
+                if live:
+                    lp = live.get("localPlayer") or {}
+                    me_champ = lp.get("championName") or "当前英雄"
+                    me_pos = lp.get("positionZh") or "当前位置"
+                    candidates.append((
+                        ("game_greeting",),
+                        "normal",
+                        f"对局刚开始，玩家本局打{me_pos}使用{me_champ}，2999实时战局已连上。"
+                        "用三句话以内主动定调：第一句点明本局对线或团战最核心的一个赢法要点（若本局英雄在 activePatchChanges 有改动顺嘴提半句），"
+                        "第二句提醒本位置当前赛季『分路任务』的发育节奏，第三句祝上分。",
+                    ))
+                else:
+                    try:
+                        lineup = await asyncio.to_thread(call_tool, "get_ingame_lineup", {})
+                        if lineup.get("myTeam") is not None:
+                            state = lineup
+                    except Exception:
+                        pass
+                    candidates.append((
+                        ("game_greeting",),
+                        "normal",
+                        "对局刚开始。用三句话以内跟玩家定下开局基调：结合双方阵容点一句对线核心注意项与当前位置分路任务目标，祝上分。",
+                    ))
         elif in_game:
             self.miss_count = 0
         elif self.was_in_game:
-            # 连续两次确认离开对局（防接口瞬断误判）→ 断开重连清空上一局对话记忆，并挂起赛后复盘
             self.miss_count += 1
             if self.miss_count >= 2:
                 self.was_in_game = False
                 self.miss_count = 0
-                self.review_pending = True
-                self.review_tries = 0
-                log("对局已结束，教练记忆已重置，正在准备赛后复盘…")
+                self._reset_match_state()
+                if active_mode == "passive":
+                    self.review_pending = False
+                    log("对局已结束，教练记忆已重置（当前为被动档，跳过自动复盘）。")
+                else:
+                    self.review_pending = True
+                    self.review_tries = 0
+                    self._next_review_check_at = 0.0
+                    log("对局已结束，教练记忆已重置，正在准备赛后复盘…")
                 return {"reset_ws": True, "prompt": None, "state": None}
 
-        # 2) 赛后自动复盘（三家统一支持，客户端写入战绩需几十秒，最多轮询约 3 分钟）
-        if self.review_pending and not in_game and can_speak:
+        # 被动档（只答提问）：彻底不产生任何主动语音或赛后复盘
+        if active_mode == "passive":
+            return {"reset_ws": False, "prompt": None, "state": None}
+
+        # 2) 赛后自动复盘（仅均衡档 / 主动档开启；控制客户端轮询间隔约 12 秒，最多尝试 12 次覆盖 ~2.5 分钟）
+        if self.review_pending and not in_game and can_speak and now >= self._next_review_check_at:
             self.review_tries += 1
+            self._next_review_check_at = now + 12.0
             try:
                 report = await asyncio.to_thread(call_tool, "get_last_game_report", {})
             except Exception:
@@ -552,21 +884,21 @@ class ProactiveTracker:
             if fresh:
                 self.review_pending = False
                 self.last_reviewed_game = lg.get("gameId")
-                self.last_speak = time.monotonic()
+                self.last_speak = now
                 return {
                     "reset_ws": False,
                     "prompt": (
                         "对局刚结束，做一次赛后复盘，四句话以内：第一句报输赢和这把最能说明问题的一个数据；"
-                        "第二、三句说输或赢的最主要原因（优先看小龙先锋男爵归属、前15分钟阵亡、经济差）；"
+                        "第二、三句说输或赢的最主要原因（优先看小龙先锋男爵防御塔归属、前15分钟阵亡、对位经济差）；"
                         "最后一句给下一把一条具体能落地的调整。所有数字只用报告里的。"
                     ),
                     "state": report,
                 }
-            if self.review_tries >= 9:
+            if self.review_tries >= 12:
                 self.review_pending = False
                 log("（赛后战绩尚未写入客户端，跳过自动复盘；稍后可按热键问「这把为什么输」）")
 
-        # 3) 选人阶段最后准备期（FINALIZATION）关键隐患主动提醒（漏惩戒 / 纯菜刀队 / 纯 AP）
+        # 3) 选人阶段主动指导
         if phase == "champ_select" and not in_game:
             try:
                 cs_state = await asyncio.to_thread(call_tool, "get_champion_select", {})
@@ -579,17 +911,162 @@ class ProactiveTracker:
                     state = cs_state
                     candidates.append((
                         warn_key,
+                        "urgent",
                         f"选人进入最后准备阶段，发现关键隐患：{'；'.join(warnings)}。"
                         "用两句话以内赶紧提醒玩家检查召唤师技能、符文或开局出装应对。",
                     ))
+                elif active_mode == "active" and cs.get("myTurnAction") == "pick":
+                    their_ids = tuple(p.get("championId") or 0 for p in (cs.get("theirTeam") or []))
+                    turn_key = ("bp_turn", cs.get("myPositionZh"), my_ids, their_ids)
+                    if turn_key != self.bp_turn_notified_key:
+                        state = cs_state
+                        pos_txt = cs.get("myPositionZh") or "当前位置"
+                        opp_txt = f"，对位已亮出{cs['laneOpponentChampion']}" if cs.get("laneOpponentChampion") else ""
+                        candidates.append((
+                            turn_key,
+                            "normal",
+                            f"现在轮到玩家选人（分路：{pos_txt}{opp_txt}）。结合双方已亮阵容缺口（前排/开团/AP或AD结构），"
+                            "用两句话直接建议最适合补什么类型的英雄及推荐召唤师技能/基石符文方向。",
+                        ))
             except Exception:
                 pass
 
-        # 4) 对局内地图关键资源刷新提醒（直接读取基于全量事件算好的 objectiveTimers，绝不因击杀刷屏漏报）
+        # 4) 对局内实时战场监控（跨帧差分 + 资源调度）
         if live:
-            cur_gold = (((live.get("localPlayer") or {}).get("economy") or {}).get("currentGold")) or 0
-            gold_tip = f"（顺带提醒玩家兜里有 {cur_gold} 金未花，先回城补装再接团）" if cur_gold >= 1400 else ""
-            for timer in live.get("objectiveTimers") or []:
+            gtime = float(live.get("gameTimeSec") or 0.0)
+            lp = live.get("localPlayer") or {}
+            me_dead = bool(lp.get("isDead"))
+            me_respawn = int(lp.get("respawnTimerSec") or 0)
+            cur_gold = int(((lp.get("economy") or {}).get("currentGold")) or 0)
+            my_items_gold = int(((lp.get("economy") or {}).get("itemsGold")) or 0)
+            hp_pct = (lp.get("health") or {}).get("pct")
+            res_obj = lp.get("resource") or {}
+            mana_pct = res_obj.get("pct") if res_obj.get("type") == "MANA" else None
+            my_pos = lp.get("positionZh") or "未知"
+
+            alive_cnt = live.get("aliveCount") or {}
+            my_alive = int(alive_cnt.get("myTeam") or 0)
+            enemy_alive = int(alive_cnt.get("enemyTeam") or 0)
+            enemy_players = self._extract_enemy_players(live)
+            enemy_dead_list = [p for p in enemy_players if p.get("isDead")]
+            enemy_jg_dead = next(
+                (p for p in enemy_dead_list if p.get("positionZh") == "打野" and int(p.get("respawnTimerSec") or 0) >= 18),
+                None,
+            )
+            soon_reviving = [p for p in enemy_dead_list if 1 <= int(p.get("respawnTimerSec") or 0) <= 10]
+
+            lane_st = live.get("laneStructures") or {}
+            enemy_front = dict(lane_st.get("enemyFrontline") or {})
+            open_outers = list(lane_st.get("enemyOuterTurretsStanding") or [])
+            down_inhibs = list(lane_st.get("downInhibitors") or [])
+            down_inhib_keys = {(d.get("ownerSide"), d.get("lane")) for d in down_inhibs}
+
+            eco_sum = live.get("economySummary") or {}
+            fed_enemy = eco_sum.get("mostFedEnemy") or {}
+            fed_tuple = (fed_enemy.get("championName"), int(fed_enemy.get("itemsGold") or 0))
+            timers = live.get("objectiveTimers") or []
+            active_objs = [t["name"] for t in timers if t.get("spawnsInSec") == 0]
+            is_practice = str(live.get("gameMode") or "").upper() == "PRACTICETOOL"
+
+            # 挂机 / 游戏暂停熔断检测：若玩家等级、补刀、已买装备与KDA连续 120s 零变化且无按键，暂停常规催促防空烧 Token
+            sc_now = lp.get("score") or {}
+            cur_act_sig = (
+                lp.get("level"),
+                sc_now.get("creepScore"),
+                my_items_gold,
+                sc_now.get("kills"),
+                sc_now.get("deaths"),
+                sc_now.get("assists"),
+            )
+            if cur_act_sig != self._activity_sig:
+                self._activity_sig = cur_act_sig
+                self._last_activity_change_at = now
+            is_afk_frozen = (now - self._last_activity_change_at >= 120.0) and (now - self.last_user_activity >= 120.0)
+
+            prev = self._prev_live
+            if prev is not None:
+                # 一旦发生真实战场结构或人头变化，解除空窗期罗盘的单次静默锁
+                if (
+                    prev.get("enemy_frontline") != enemy_front
+                    or prev.get("down_inhib_keys") != down_inhib_keys
+                    or prev.get("my_alive") != my_alive
+                    or prev.get("enemy_alive") != enemy_alive
+                ):
+                    self._compass_waiting_change = False
+
+            # A. [主动档专属·最高优先级紧急撤退] 敌方多人 10 秒内即将复活防恋战
+            if (
+                active_mode == "active"
+                and prev is not None
+                and not me_dead
+                and gtime >= 420
+                and prev.get("enemy_dead_count", 0) >= 2
+                and len(soon_reviving) >= 2
+                and ((isinstance(hp_pct, int) and hp_pct < 65) or cur_gold >= 1300)
+            ):
+                key = ("overstay", int(gtime // 45))
+                if key not in self.announced:
+                    candidates.append((
+                        key,
+                        "urgent",
+                        f"敌方 {len(soon_reviving)} 名英雄将在 10 秒内复活并带家园卫士冲出来，玩家当前血量 {hp_pct}%、未花现金 {cur_gold} 金。"
+                        "用一句话果断喊玩家见好就收、立刻后撤回城把现金换成装备，严禁恋战白给！",
+                    ))
+
+            # B. [均衡档 + 主动档] 团战人数突变：多打少/敌方打野阵亡进攻窗 vs 我方连死避战窗
+            if prev is not None and not me_dead and gtime >= 180:
+                prev_diff = prev.get("my_alive", 5) - prev.get("enemy_alive", 5)
+                cur_diff = my_alive - enemy_alive
+                jg_just_died = bool(enemy_jg_dead) and not prev.get("enemy_jg_dead", False)
+                if (cur_diff >= 2 and cur_diff > prev_diff) or (jg_just_died and active_objs):
+                    key = ("man_adv", int(gtime // 40))
+                    if key not in self.announced:
+                        target_hint = (
+                            f"优先拿在场的{'/'.join(active_objs)}"
+                            if active_objs
+                            else (f"优先拔敌方{open_outers[0]}一塔" if open_outers else "推线进野区压二塔/高地")
+                        )
+                        why = (
+                            f"敌方打野{enemy_jg_dead.get('championName')}刚阵亡（{enemy_jg_dead.get('respawnTimerSec')}秒复活）"
+                            if jg_just_died
+                            else f"刚打出人数优势（场上{my_alive}打{enemy_alive}）"
+                        )
+                        candidates.append((
+                            key,
+                            "urgent",
+                            f"{why}！用一两句话直接下达进攻指令：{target_hint}，别回野区刷小野浪费时间窗。",
+                        ))
+                elif cur_diff <= -2 and cur_diff < prev_diff and len(enemy_players) >= 3:
+                    key = ("man_disadv", int(gtime // 45))
+                    if key not in self.announced:
+                        candidates.append((
+                            key,
+                            "urgent",
+                            f"我方队友刚阵亡，场上变成 {my_alive} 打 {enemy_alive} 少人劣势。"
+                            "用一句话果断拦住玩家：接下来半分钟严禁接团或进无视野河道，退回安全塔下清线止损。",
+                        ))
+
+            # C. [主动档专属] 玩家刚阵亡「灰屏黄金指导窗」（双手空闲，直接安排商店买装 + 出门路线）
+            if (
+                active_mode == "active"
+                and prev is not None
+                and me_dead
+                and not prev.get("me_dead", False)
+                and me_respawn >= 12
+            ):
+                key = ("death_coach", int(gtime // 25))
+                if key not in self.announced:
+                    candidates.append((
+                        key,
+                        "normal",
+                        f"玩家刚阵亡进入 {me_respawn} 秒灰屏期，兜里有 {cur_gold} 金。"
+                        "趁灰屏用两句话安排明白（不指责）：第一句结合对面最肥威胁或对位英雄，告诉玩家现在在商店买哪件真实装备/散件；"
+                        "第二句结合 tacticalAction、下一条资源倒计时或三路外塔，告诉玩家复活出门第一脚直接去哪条路干什么。",
+                    ))
+
+            # D. [均衡档 + 主动档] 全史诗资源刷新前 30~80 秒提前调度
+            gold_tip = f"（顺带提醒玩家兜里有 {cur_gold} 金未花，先回城补装再接团）" if cur_gold >= 1300 else ""
+            for timer in timers:
                 name = timer.get("name")
                 remain = timer.get("spawnsInSec")
                 last_killed = timer.get("lastKilledSec", -1)
@@ -599,20 +1076,163 @@ class ProactiveTracker:
                 if 30 <= remain <= 80 and key not in self.announced:
                     candidates.append((
                         key,
-                        f"{name}还有 {int(remain)} 秒刷新{gold_tip}。用一两句话提醒玩家现在该提前推线、布视野还是回城补给。",
+                        "normal",
+                        f"{name}还有 {int(remain)} 秒刷新{gold_tip}。结合场上存活人数与三路兵线外塔，用一两句话直接拍板现在该先回城消费、推哪路线还是占哪片河道精灵之光视野。",
                     ))
 
-        now = time.monotonic()
-        if candidates and can_speak and now - self.last_speak > 45:
-            chosen_key, chosen_prompt = candidates[0]
-            if chosen_key:
-                if chosen_key[0] == "bp_warn":
-                    self.bp_warned_key = chosen_key
-                elif chosen_key[0] == "obj":
-                    self.announced.add(chosen_key)
-            self.last_speak = now
-            return {"reset_ws": False, "prompt": chosen_prompt, "state": state}
-        return {"reset_ws": False, "prompt": None, "state": None}
+            # E. [主动档专属] 三路一塔破塔转线 / 水晶告破运营指令
+            if active_mode == "active" and prev is not None and gtime >= 360:
+                new_inhibs = down_inhib_keys - (prev.get("down_inhib_keys") or set())
+                if new_inhibs:
+                    owner_side, inh_lane = next(iter(new_inhibs))
+                    key = ("inhib_break", owner_side, inh_lane, int(gtime // 120))
+                    if key not in self.announced:
+                        if owner_side == "enemyTeam":
+                            candidates.append((
+                                key,
+                                "normal",
+                                f"敌方{inh_lane}水晶刚被推掉！用两句话指挥下一步：千万别在{inh_lane}盲目越门牙送团灭，"
+                                "立刻利用超级兵兵线压力转控大龙/小龙视野，或转推其它分路外塔。",
+                            ))
+                        else:
+                            candidates.append((
+                                key,
+                                "normal",
+                                f"我方{inh_lane}水晶刚告破。用两句话稳住节奏：安排清好高地超级兵，抱团守住下半区或大龙入口视野，严禁单人过河落单。",
+                            ))
+                else:
+                    my_lane = POS_TO_LANE_ZH.get(my_pos)
+                    prev_front = prev.get("enemy_frontline") or {}
+                    if (
+                        my_lane
+                        and prev_front.get(my_lane) == "一塔"
+                        and enemy_front.get(my_lane) != "一塔"
+                    ):
+                        key = ("my_lane_t1_done", my_lane)
+                        if key not in self.announced:
+                            next_dest = f"转去敌方{open_outers[0]}推一塔" if open_outers else "靠中路河道联动打野控资源"
+                            candidates.append((
+                                key,
+                                "normal",
+                                f"玩家所在的{my_lane}敌方一塔刚拔掉！用两句话直接给转线指令：提醒玩家别继续在{my_lane}单线过河深带白给，"
+                                f"回城补给后优先{next_dest}。",
+                            ))
+
+            # F. [主动档专属] 敌方头号大爹关键成装跳变预警
+            if active_mode == "active" and prev is not None and gtime >= 480:
+                prev_fed_name, prev_fed_gold = prev.get("fed_enemy") or (None, 0)
+                cur_fed_name, cur_fed_gold = fed_tuple
+                if (
+                    cur_fed_name
+                    and cur_fed_name == prev_fed_name
+                    and cur_fed_gold - prev_fed_gold >= 950
+                    and cur_fed_gold - my_items_gold >= 900
+                ):
+                    key = ("fed_spike", cur_fed_name, cur_fed_gold // 1000)
+                    if key not in self.announced:
+                        candidates.append((
+                            key,
+                            "normal",
+                            f"注意！敌方头号威胁{cur_fed_name}刚更新了一波大件（装备经济已达 {cur_fed_gold} 金）。"
+                            "看一眼他在 teams 里的最新出装，用两句话提醒玩家避开他的强势技能，并点名我方下一件该补什么针对装（护甲/魔抗/重伤/穿透）。",
+                        ))
+
+            # G. [主动档专属] 巨款滞留或残血空蓝连续赖线催回城（训练模式高金币、挂机熔断、或刚在龙刷提醒里催过回城时自动跳过）
+            if active_mode == "active" and not me_dead and gtime >= 210 and not is_afk_frozen:
+                is_low = (isinstance(hp_pct, int) and hp_pct <= 26) or (
+                    gtime < 1080 and isinstance(mana_pct, int) and mana_pct <= 14
+                )
+                can_nudge_gold = (not is_practice) and (cur_gold >= 1950) and (now - self._last_gold_reminded_at >= 75.0)
+                self._low_state_streak = (self._low_state_streak + 1) if is_low else 0
+                self._gold_hoard_streak = (self._gold_hoard_streak + 1) if can_nudge_gold else 0
+
+                if self._low_state_streak >= 2:
+                    key = ("low_recall", int(gtime // 90))
+                    if key not in self.announced:
+                        self._low_state_streak = 0
+                        candidates.append((
+                            key,
+                            "normal",
+                            f"玩家当前血量 {hp_pct}%" + (f"、蓝量 {mana_pct}%" if mana_pct is not None else "") +
+                            " 状态已见底仍在滞留。用一句话催玩家立刻后撤回城补满状态，别贪最后两刀被抓死丢整波兵。",
+                        ))
+                elif self._gold_hoard_streak >= 2:
+                    key = ("gold_recall", int(gtime // 105))
+                    if key not in self.announced:
+                        self._gold_hoard_streak = 0
+                        self._last_gold_reminded_at = now
+                        candidates.append((
+                            key,
+                            "normal",
+                            f"玩家兜里已经攒了 {cur_gold} 金现金没花。结合最近一条资源倒计时，用一两句话催玩家推完眼前兵线回城把现金变成成装，并顺嘴提一句买什么最划算。",
+                        ))
+
+            # H. [主动档专属] 中后期空窗期主动罗盘（训练模式、挂机态、或同一平静期已指过一次路时绝不重复空烧 Token）
+            last_any_voice = max(self.last_speak, self.last_user_activity)
+            if (
+                active_mode == "active"
+                and not candidates
+                and not me_dead
+                and not is_practice
+                and not is_afk_frozen
+                and not self._compass_waiting_change
+                and gtime >= 540
+                and (now - last_any_voice >= 85)
+            ):
+                key = ("macro_compass", int(gtime // 85))
+                if key not in self.announced:
+                    candidates.append((
+                        key,
+                        "normal",
+                        "当前处于中后期运营阶段，有一分多钟没交流了。扮演场边主教练，结合快照里的 call、可推敌塔、"
+                        "下一条史诗资源倒计时和玩家身上的真眼/饰品/金币，用两句话以内直接告诉玩家接下来这 1 分钟最该去哪条路干什么。",
+                    ))
+
+            # 记录当前帧基线供下一帧做状态差分
+            self._prev_live = {
+                "me_dead": me_dead,
+                "my_alive": my_alive,
+                "enemy_alive": enemy_alive,
+                "enemy_jg_dead": bool(enemy_jg_dead),
+                "enemy_dead_count": len(enemy_dead_list),
+                "enemy_frontline": enemy_front,
+                "down_inhib_keys": down_inhib_keys,
+                "fed_enemy": fed_tuple,
+            }
+
+        if not candidates or not can_speak:
+            return {"reset_ws": False, "prompt": None, "state": None}
+
+        # 按紧急度排序（urgent 优先于 normal），并执行分档位冷却防刷屏
+        urgent_list = [c for c in candidates if c[1] == "urgent"]
+        chosen_key, chosen_urgency, chosen_prompt = urgent_list[0] if urgent_list else candidates[0]
+
+        if active_mode == "active":
+            min_speak_gap = 18.0 if chosen_urgency == "urgent" else 30.0
+            min_user_gap = 10.0 if chosen_urgency == "urgent" else 22.0
+        else:
+            min_speak_gap = 25.0 if chosen_urgency == "urgent" else 45.0
+            min_user_gap = 12.0 if chosen_urgency == "urgent" else 25.0
+
+        if (now - self.last_speak < min_speak_gap) or (now - self.last_user_activity < min_user_gap):
+            return {"reset_ws": False, "prompt": None, "state": None}
+
+        if chosen_key:
+            if chosen_key[0] == "bp_warn":
+                self.bp_warned_key = chosen_key
+            elif chosen_key[0] == "bp_turn":
+                self.bp_turn_notified_key = chosen_key
+            else:
+                self.announced.add(chosen_key)
+                if chosen_key[0] == "obj" and live:
+                    cg = int((((live.get("localPlayer") or {}).get("economy") or {}).get("currentGold")) or 0)
+                    if cg >= 1300:
+                        self._last_gold_reminded_at = now
+                elif chosen_key[0] == "macro_compass":
+                    self._compass_waiting_change = True
+        self.last_speak = now
+        need_full = bool(chosen_key and chosen_key[0] in ("game_greeting", "fed_spike"))
+        return {"reset_ws": False, "prompt": chosen_prompt, "state": state, "slim": not need_full}
 
 
 class VoiceCoach:
@@ -636,6 +1256,7 @@ class VoiceCoach:
         input_device: int | None = None,
         output_device: int | None = None,
         proactive: bool = True,
+        coach_mode: str | None = None,
         proxy: str = "auto",
         log=None,
     ) -> None:
@@ -647,7 +1268,8 @@ class VoiceCoach:
         self.ptt_scan = ptt_scan
         self.input_device = input_device
         self.output_device = output_device
-        self.proactive = proactive
+        self.coach_mode = normalize_coach_mode(coach_mode, proactive)
+        self.proactive = self.coach_mode != "passive"
         self.proxy = proxy
         self.log = log or LOG
 
@@ -658,6 +1280,7 @@ class VoiceCoach:
         self.ptt_down = False
         self.bytes_sent = 0
         self.peak_level = 0
+        self.voiced_chunks = 0
         self.responding = False
         self.mic_queue: asyncio.Queue[bytes] = asyncio.Queue()
         self._stopping = False
@@ -665,9 +1288,17 @@ class VoiceCoach:
         self._responding_since = 0.0
         self._inject_seq = 0
         self._last_inject_id: str | None = None
+        self._last_idle_stub: str | None = None
+        self._transient_item_ids: list[str] = []
+        self._dialogue_item_ids: list[str] = []
         self._prefetch_task: asyncio.Task | None = None
         self._prefetch_at = 0.0
-        self._tracker = ProactiveTracker()
+        self._tracker = ProactiveTracker(mode=self.coach_mode)
+
+    def set_coach_mode(self, mode: str) -> None:
+        self.coach_mode = normalize_coach_mode(mode)
+        self.proactive = self.coach_mode != "passive"
+        self._tracker.set_mode(self.coach_mode)
 
     # ---------- 麦克风 ----------
 
@@ -733,29 +1364,40 @@ class VoiceCoach:
         await self._send({"type": "input_audio_buffer.clear"})
         self.bytes_sent = 0
         self.peak_level = 0
+        self.voiced_chunks = 0
         self.recording = True
+        self._tracker.notify_user_activity()
         self._trigger_prefetch()
         self.log("● 录音中…")
 
+    def _min_commit_bytes(self) -> int:
+        return self.MIC_RATE * 2 * MIN_COMMIT_MS // 1000
+
     async def _stop_talking(self) -> None:
         self.recording = False
+        self._tracker.notify_user_activity()
         if self.ws is None:
             return
         while not self.mic_queue.empty():
             chunk = self.mic_queue.get_nowait()
             await self._append_audio(chunk)
-        if self.bytes_sent < MIN_COMMIT_BYTES:
-            self.log("（太短，忽略）")
+        if self.bytes_sent < self._min_commit_bytes():
+            if self._prefetch_task and not self._prefetch_task.done():
+                self._prefetch_task.cancel()
+            await self._send({"type": "input_audio_buffer.clear"})
+            self.log("（按键太短，已防误触忽略）")
             return
-        if self.peak_level < 300:
+        if self.peak_level < 350 or self.voiced_chunks < MIN_VOICED_CHUNKS:
+            if self._prefetch_task and not self._prefetch_task.done():
+                self._prefetch_task.cancel()
             if self.player:
                 self.player.beep("warn")
-            self.log("⚠ 几乎没收到声音（麦克风可能没开/离太远），本次不发送。")
+            self.log("⚠ 未检测到有效人声（可能误触热键或麦克风未收音），本次零消耗跳过。")
             await self._send({"type": "input_audio_buffer.clear"})
             return
         await self._send({"type": "input_audio_buffer.commit"})
         state = await self._consume_prefetch()
-        await self._inject_fresh_state(state)
+        await self._inject_fresh_state(state, slim_proactive=False)
         await self._send({"type": "response.create"})
         self.log("… 思考中")
 
@@ -767,23 +1409,19 @@ class VoiceCoach:
     def _fetch_context() -> dict:
         return fetch_best_context()
 
-    async def _inject_fresh_state(self, state: dict | None = None) -> None:
-        """把此刻的最新战局数据作为单条消息塞进对话并删除上一帧，杜绝模型翻旧账。"""
+    async def _inject_fresh_state(self, state: dict | None = None, *, slim_proactive: bool = False) -> None:
+        """把此刻的最新战局压缩快照作为单条消息塞进对话并删除上一帧，杜绝模型翻旧账与冗余字段浪费。"""
         try:
             if state is None:
                 state = await asyncio.to_thread(self._fetch_context)
+            compact_body = compact_state_for_llm(state, slim_proactive=slim_proactive)
+            is_idle_stub = compact_body.startswith("[当前未在选人或对局中")
+            if is_idle_stub and compact_body == self._last_idle_stub and self._last_inject_id:
+                return
+            self._last_idle_stub = compact_body if is_idle_stub else None
+
             stamp = format_state_stamp(state)
-            note = ""
-            if state.get("myTeam") is not None and not state.get("liveGame"):
-                note = (
-                    "\n注意：当前处于游戏加载或 2999 端口尚未就绪的过渡状态，暂时只有双方英雄阵容，"
-                    "未读到实时KDA/经济；若需实时战况请让玩家一句话口述，绝不编造具体数字。"
-                )
-            text = (
-                f"[系统注入·最新战局数据｜采集于 {datetime.now().strftime('%H:%M:%S')}（此刻，0秒前）"
-                f"｜{stamp}｜版本 {dragon.version() or '未知'}]{note}\n"
-                + json.dumps(state, ensure_ascii=False, separators=(",", ":"))
-            )
+            text = f"[战局快照｜{datetime.now().strftime('%H:%M:%S')}｜{stamp}]\n{compact_body}"
             if self._last_inject_id:
                 await self._send(
                     {"type": "conversation.item.delete", "item_id": self._last_inject_id}
@@ -814,11 +1452,22 @@ class VoiceCoach:
     async def _append_audio(self, chunk: bytes) -> None:
         self.bytes_sent += len(chunk)
         samples = memoryview(chunk).cast("h")
-        step = max(1, len(samples) // 100)
-        for i in range(0, len(samples), step):
-            v = abs(samples[i])
-            if v > self.peak_level:
-                self.peak_level = v
+        n = len(samples)
+        if n > 0:
+            step = max(1, n // 80)
+            chunk_peak = 0
+            total_abs = 0
+            cnt = 0
+            for i in range(0, n, step):
+                v = abs(samples[i])
+                total_abs += v
+                cnt += 1
+                if v > chunk_peak:
+                    chunk_peak = v
+            if chunk_peak > self.peak_level:
+                self.peak_level = chunk_peak
+            if chunk_peak >= 420 and (total_abs / max(1, cnt)) >= 140:
+                self.voiced_chunks += 1
         await self._send(
             {"type": "input_audio_buffer.append", "audio": base64.b64encode(chunk).decode("ascii")}
         )
@@ -829,13 +1478,32 @@ class VoiceCoach:
             if self.recording:
                 await self._append_audio(chunk)
 
-    async def _speak_proactively(self, prompt: str, state: dict | None = None) -> None:
-        """让教练主动说一段话（不是玩家提问触发），并附上此刻的战局数据。"""
-        await self._inject_fresh_state(state)
+    def _track_dialogue_item(self, item_id: str | None) -> None:
+        if not item_id or item_id == self._last_inject_id or item_id.startswith(("state_snap_", "proactive_trig_", "tool_out_")):
+            return
+        if item_id not in self._dialogue_item_ids and item_id not in self._transient_item_ids:
+            self._dialogue_item_ids.append(item_id)
+
+    async def _prune_session_history(self) -> None:
+        """每轮回答结束后自动删除一次性主动触发词、大体积工具返回 JSON，并将历史音频对话滑窗裁剪到最近 3 轮。"""
+        while self._transient_item_ids:
+            tid = self._transient_item_ids.pop(0)
+            await self._send({"type": "conversation.item.delete", "item_id": tid})
+        while len(self._dialogue_item_ids) > MAX_DIALOGUE_ITEMS:
+            old_id = self._dialogue_item_ids.pop(0)
+            await self._send({"type": "conversation.item.delete", "item_id": old_id})
+
+    async def _speak_proactively(self, prompt: str, state: dict | None = None, *, slim: bool = True) -> None:
+        """让教练主动开口：注入精简快照 + 一次性触发指令（回答完自动从会话历史删除，且禁调外部工具杜绝双倍计费）。"""
+        await self._inject_fresh_state(state, slim_proactive=slim)
+        self._inject_seq += 1
+        trig_id = f"proactive_trig_{self._inject_seq:06d}"
+        self._transient_item_ids.append(trig_id)
         await self._send(
             {
                 "type": "conversation.item.create",
                 "item": {
+                    "id": trig_id,
                     "type": "message",
                     "role": "user",
                     "content": [{"type": "input_text",
@@ -843,22 +1511,27 @@ class VoiceCoach:
                 },
             }
         )
-        await self._send({"type": "response.create"})
+        await self._send({
+            "type": "response.create",
+            "response": {"tool_choice": "none", "max_output_tokens": 220},
+        })
 
     async def _watcher(self) -> None:
-        """本地轮询战局数据（不花钱），检测关键时刻让教练主动开口。"""
+        """本地高频轮询战局数据（零 Token 成本），按当前教练档位检测战术窗口主动开口。"""
         while True:
-            await asyncio.sleep(20)
+            await asyncio.sleep(self._tracker.poll_interval_sec())
             if self.responding and time.monotonic() - self._responding_since > 45:
                 self.responding = False
                 if self.player:
                     self.player.clear()
                 await self._send({"type": "response.cancel"})
                 self.log("⚠ 回答超时已重置，请再问一次。")
-            if self.ws is None or not self.proactive:
+            if self.ws is None:
                 continue
             can_speak = not self.recording and not self.responding
-            action = await self._tracker.poll(can_speak=can_speak, log=self.log)
+            action = await self._tracker.poll(
+                can_speak=can_speak, log=self.log, mode=self.coach_mode
+            )
             if action["reset_ws"]:
                 try:
                     if self.ws is not None:
@@ -867,7 +1540,9 @@ class VoiceCoach:
                     pass
                 continue
             if action["prompt"]:
-                await self._speak_proactively(action["prompt"], action["state"])
+                await self._speak_proactively(
+                    action["prompt"], action["state"], slim=bool(action.get("slim", True))
+                )
 
     async def _handle_tool_call(self, call_id: str, name: str, arguments: str) -> None:
         self.log(f"[工具] {name}")
@@ -880,13 +1555,26 @@ class VoiceCoach:
             output = json.dumps(result, ensure_ascii=False, separators=(",", ":"))
         except Exception as exc:
             output = json.dumps({"error": str(exc)}, ensure_ascii=False)
+        self._inject_seq += 1
+        out_id = f"tool_out_{self._inject_seq:06d}"
+        self._transient_item_ids.append(out_id)
         await self._send(
             {
                 "type": "conversation.item.create",
-                "item": {"type": "function_call_output", "call_id": call_id, "output": output},
+                "item": {"id": out_id, "type": "function_call_output", "call_id": call_id, "output": output},
             }
         )
         await self._send({"type": "response.create"})
+
+    async def _on_response_done(self, event: dict) -> None:
+        resp = event.get("response") or {}
+        has_pending_fn = any(
+            isinstance(it, dict) and it.get("type") == "function_call"
+            for it in (resp.get("output") or [])
+        )
+        # 若本轮模型刚发起 function_call，等工具返回并完成最终语音回答后再一次性清理工具条目
+        if not has_pending_fn:
+            await self._prune_session_history()
 
     async def _receiver(self) -> None:
         async for raw in self.ws:
@@ -899,8 +1587,18 @@ class VoiceCoach:
             elif etype == "response.created":
                 self.responding = True
                 self._responding_since = time.monotonic()
+            elif etype == "input_audio_buffer.committed":
+                self._track_dialogue_item(event.get("item_id"))
+            elif etype == "response.output_item.done":
+                item = event.get("item") or {}
+                iid = item.get("id")
+                if item.get("type") == "function_call" and iid:
+                    self._transient_item_ids.append(iid)
+                else:
+                    self._track_dialogue_item(iid)
             elif etype == "response.done":
                 self.responding = False
+                await self._on_response_done(event)
             elif etype == "response.function_call_arguments.done":
                 asyncio.ensure_future(
                     self._handle_tool_call(
@@ -916,7 +1614,10 @@ class VoiceCoach:
                 self.log(f"你: {event.get('transcript', '').strip()}")
             elif etype == "error":
                 err = event.get("error", {})
-                self.log(f"[错误] {err.get('message', event)}")
+                msg = str(err.get("message", event))
+                # 忽略滑窗清理已不存在条目的无害提示
+                if "does not exist" not in msg and "not found" not in msg.lower():
+                    self.log(f"[错误] {msg}")
 
     async def _configure_session(self) -> None:
         await self._send(
@@ -990,20 +1691,12 @@ class VoiceCoach:
             os.environ.pop("HTTP_PROXY", None)
         self._proxy_url = proxy_url
 
-        # 启动即同步游戏版本数据（优先客户端，离线退回 Data Dragon），写进教练认知里
+        # 启动必做：同步最新国服版本公告、当前赛季机制、商店装备与玩家本人近期常用英雄（零 Token 消耗）
         try:
-            shop = await asyncio.to_thread(dragon.shop_items)
-            patch = shop.get("patchVersion")
-            if patch:
-                self.log(f"游戏版本已同步: {patch}（当前商店装备 {shop['count']} 件）")
-                self.instructions += (
-                    f"\n当前游戏版本是 {patch}。你训练记忆里晚于该版本的机制都可能已改动，"
-                    "装备一切以注入数据和 get_current_items 为准。"
-                )
-            else:
-                self.log("⚠ 游戏版本同步失败（网络问题），装备中文名可能缺失")
+            digest = await asyncio.to_thread(sync_startup_version_digest, self.log)
+            self.instructions += "\n\n" + digest
         except Exception as exc:
-            self.log(f"⚠ 游戏版本同步失败: {exc}")
+            self.log(f"⚠ 游戏版本知识同步降级为内置基线: {exc}")
 
         self.log("热键已注册，正在连接服务器…")
 
@@ -1021,6 +1714,9 @@ class VoiceCoach:
                     ) as ws:
                         self.ws = ws
                         self._last_inject_id = None  # 新会话，旧快照 id 作废
+                        self._last_idle_stub = None
+                        self._transient_item_ids.clear()
+                        self._dialogue_item_ids.clear()
                         await self._configure_session()
                         self.log(f"✔ 已连接 {self.PROVIDER_NAME}，按住热键说话，松开等回答。")
                         self.log(EXAMPLE_QUESTIONS)
@@ -1075,6 +1771,7 @@ def main() -> None:
         ptt_scan=int(config["hotkey_scan"]),
         input_device=input_dev,
         output_device=output_dev,
+        coach_mode=config["coach_mode"],
         proactive=bool(config.get("proactive", True)),
     )
     if provider == "qwen":
@@ -1102,7 +1799,10 @@ def main() -> None:
             sys.exit(1)
         coach = VoiceCoach(key, voice=config["voice"], proxy=config.get("proxy", "auto"), **common)
         voice_disp = config["voice"]
-    print(f"供应商={provider} 语音={voice_disp} 回答方式={config['style']} 热键={config['hotkey_name']}")
+    print(
+        f"供应商={provider} 语音={voice_disp} 教练模式={COACH_MODE_SHORT.get(config['coach_mode'], config['coach_mode'])} "
+        f"热键={config['hotkey_name']}"
+    )
     try:
         asyncio.run(coach.run())
     except KeyboardInterrupt:

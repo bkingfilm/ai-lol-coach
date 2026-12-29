@@ -102,12 +102,31 @@ class App:
                 self.root.iconbitmap(str(ico))
         except Exception:
             pass
-        self.root.geometry("600x920")
-        self.root.minsize(540, 820)
+        self.root.geometry("600x940")
+        self.root.minsize(540, 840)
         self._build_ui()
         if not _is_windows_admin():
             self.log("⚠ 当前未以管理员权限运行：若切进英雄联盟窗口后按热键没反应，请关闭后右键『以管理员身份运行』（打包版 exe 默认自动提权）。")
+        self._warm_version_knowledge_bg()
         self._pump_logs()
+
+    def _warm_version_knowledge_bg(self) -> None:
+        """用户打开面板即后台同步最新国服版本公告与当前赛季机制（零 Token 消耗，不卡界面）。"""
+        def _worker() -> None:
+            try:
+                from src.lol_coach_mcp import dragon, meta_sync
+                know = meta_sync.sync_on_startup()
+                mains = meta_sync.get_player_main_champions(max_champs=4)
+                pub = know.get("publicPatch") or "最新"
+                cli = know.get("clientPatch") or dragon.version() or "最新"
+                loaded = "、".join(know.get("patchesLoaded") or [])
+                loaded_txt = f"｜已抓取官方公告 {loaded}" if loaded else ""
+                main_txt = f"｜常用英雄 {'/'.join(mains[:3])}" if mains else ""
+                self.log(f"[初始化] 最新版本数据已就绪：国服 {pub}（客户端 {cli}{loaded_txt}{main_txt}）")
+            except Exception as exc:
+                self.log(f"（版本预同步离线兜底：{exc}）")
+
+        threading.Thread(target=_worker, daemon=True).start()
 
     # ---------- UI ----------
 
@@ -331,7 +350,7 @@ class App:
         self.gain_label.grid(row=3, column=2, sticky="e", padx=(8, 0), pady=5)
 
         # ── 卡片 3：操作
-        ops = self._card(page, "操作")
+        ops = self._card(page, "操作", "随时可切换教练主动程度")
         self._row_label(ops, 0, "说话热键")
         hk = ttk.Frame(ops, style="Card.TFrame")
         hk.grid(row=0, column=1, columnspan=2, sticky="we", pady=5)
@@ -341,13 +360,44 @@ class App:
         self.hotkey_label.pack(side="left")
         self.hotkey_btn = ttk.Button(hk, text="修改", width=6, command=self._capture_hotkey)
         self.hotkey_btn.pack(side="left", padx=(8, 0))
-        self.proactive_var = tk.BooleanVar(value=bool(self.config.get("proactive", True)))
-        tk.Checkbutton(ops, text=" 关键时刻主动提醒（开局 / 龙刷新）",
-                       variable=self.proactive_var, command=self._on_proactive_changed,
-                       bg=C["card"], activebackground=C["card"], fg=C["ink"],
-                       activeforeground=C["ink"], selectcolor=C["card"], font=(FONT, 10),
-                       bd=0, highlightthickness=0, cursor="hand2").grid(
-            row=1, column=0, columnspan=3, sticky="w", pady=(4, 2))
+
+        self._row_label(ops, 1, "教练档位")
+        mode_bar = tk.Frame(ops, bg=C["card"])
+        mode_bar.grid(row=1, column=1, columnspan=2, sticky="we", pady=(5, 2))
+        self.coach_mode_var = tk.StringVar(
+            value=vc.normalize_coach_mode(
+                self.config.get("coach_mode"), self.config.get("proactive", True)
+            )
+        )
+        self._mode_btns: dict[str, tk.Button] = {}
+        for idx, m_key in enumerate(vc.COACH_MODES):
+            mode_bar.columnconfigure(idx, weight=1)
+            btn = tk.Button(
+                mode_bar,
+                text=vc.COACH_MODE_LABELS[m_key],
+                command=lambda m=m_key: self._on_coach_mode_selected(m),
+                relief="flat",
+                bd=0,
+                font=(FONT, 9, "bold"),
+                padx=8,
+                pady=5,
+                cursor="hand2",
+                highlightthickness=1,
+            )
+            btn.grid(row=0, column=idx, sticky="we", padx=(0 if idx == 0 else 6, 0))
+            self._mode_btns[m_key] = btn
+
+        self.mode_hint_label = tk.Label(
+            ops,
+            text="",
+            bg=C["card"],
+            fg=C["muted"],
+            font=(FONT, 9),
+            anchor="w",
+            justify="left",
+        )
+        self.mode_hint_label.grid(row=2, column=1, columnspan=2, sticky="we", pady=(2, 2))
+        self._paint_mode_buttons()
 
         # 主按钮：拉片笔记主色蓝，通栏
         self.start_btn = tk.Button(page, text="▶  启动教练", command=self._toggle_engine,
@@ -400,13 +450,35 @@ class App:
         else:
             self.start_btn.config(text="■  停止教练", bg=C["red"], activebackground="#b91c1c")
 
+    def _paint_mode_buttons(self) -> None:
+        cur = self.coach_mode_var.get()
+        for m_key, btn in self._mode_btns.items():
+            if m_key == cur:
+                btn.config(
+                    bg=C["blue"],
+                    fg="#ffffff",
+                    activebackground=C["blue_dark"],
+                    activeforeground="#ffffff",
+                    highlightbackground=C["blue"],
+                )
+            else:
+                btn.config(
+                    bg=C["soft"],
+                    fg=C["sub"],
+                    activebackground=C["blue_soft"],
+                    activeforeground=C["blue"],
+                    highlightbackground=C["field_line"],
+                )
+        self.mode_hint_label.config(text=vc.COACH_MODE_HINTS.get(cur, ""))
+
     def _set_status(self, state: str) -> None:
         hk = self.config.get("hotkey_name", "")
+        mode_short = vc.COACH_MODE_SHORT.get(self.config.get("coach_mode", "balanced"), "")
         styles = {
             "idle": ("● 未启动", C["muted"], C["soft"], C["line"],
-                     "填好凭据后点「启动教练」"),
+                     f"填好凭据后点「启动教练」｜当前：{mode_short}"),
             "running": ("● 运行中", C["green"], C["green_soft"], C["green_line"],
-                        f"按住 {hk} 说话，松开等回答"),
+                        f"按住 {hk} 说话｜当前：{mode_short}"),
             "stopped": ("● 已停止", C["muted"], C["soft"], C["line"], "教练已停止"),
         }
         text, fg, bg, line, foot = styles[state]
@@ -553,6 +625,9 @@ class App:
         self.config["gain"] = round(self.gain_var.get(), 1)
         self.config["input_device"] = self.input_var.get()
         self.config["output_device"] = self.output_var.get()
+        mode = vc.normalize_coach_mode(self.coach_mode_var.get())
+        self.config["coach_mode"] = mode
+        self.config["proactive"] = mode != "passive"
         proxy_text = self.proxy_var.get().strip()
         self.config["proxy"] = {"自动检测": "auto", "直连（不用代理）": ""}.get(proxy_text, proxy_text)
         vc.save_config(self.config)
@@ -568,12 +643,19 @@ class App:
         if self.engine is not None and self._engine_signature() != self._active_signature:
             self._schedule_restart("设置已修改，正在重启教练…")
 
-    def _on_proactive_changed(self) -> None:
-        self.config["proactive"] = self.proactive_var.get()
+    def _on_coach_mode_selected(self, mode: str) -> None:
+        norm = vc.normalize_coach_mode(mode)
+        self.coach_mode_var.set(norm)
+        self.config["coach_mode"] = norm
+        self.config["proactive"] = norm != "passive"
         vc.save_config(self.config)
+        self._paint_mode_buttons()
         if self.engine is not None:
-            self.engine.proactive = self.config["proactive"]  # 即时生效，无需重启
-        self.log("主动提醒已" + ("开启" if self.config["proactive"] else "关闭"))
+            self.engine.set_coach_mode(norm)  # 即时生效，无需重连
+            self._set_status("running")
+        else:
+            self._set_status("idle")
+        self.log(f"教练档位已切换为：【{vc.COACH_MODE_LABELS[norm]}】— {vc.COACH_MODE_HINTS[norm]}")
 
     def _on_gain_changed(self) -> None:
         self.gain_label.config(text=f"x{self.gain_var.get():.1f}")
@@ -603,7 +685,8 @@ class App:
         vc.save_config(self.config)
         self.hotkey_label.config(text=name)
         if self.engine is not None:
-            self.footer_label.config(text=f"按住 {name} 说话，松开等回答")
+            mode_short = vc.COACH_MODE_SHORT.get(self.config.get("coach_mode", "balanced"), "")
+            self.footer_label.config(text=f"按住 {name} 说话｜当前：{mode_short}")
         self.hotkey_btn.config(state="normal")
         self.log(f"热键已设为: {name}")
         if self.engine is not None and self._engine_signature() != self._active_signature:
@@ -674,6 +757,7 @@ class App:
             ptt_scan=int(self.config["hotkey_scan"]),
             input_device=input_dev,
             output_device=output_dev,
+            coach_mode=self.config["coach_mode"],
             proactive=bool(self.config.get("proactive", True)),
             log=self.log,
         )

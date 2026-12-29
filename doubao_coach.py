@@ -22,12 +22,16 @@ from src.lol_coach_mcp import dragon
 from voice_coach import (
     EXAMPLE_QUESTIONS,
     LOG,
+    MIN_COMMIT_MS,
     Player,
     ProactiveTracker,
     build_instructions,
+    compact_state_for_llm,
     fetch_best_context,
     format_state_stamp,
+    normalize_coach_mode,
     pick_input_device,
+    sync_startup_version_digest,
     voice_speaking_style,
 )
 
@@ -118,6 +122,7 @@ class DoubaoCoach:
         input_device: int | None = None,
         output_device: int | None = None,
         proactive: bool = True,
+        coach_mode: str | None = None,
         log=None,
     ) -> None:
         self.app_id = app_id
@@ -129,7 +134,8 @@ class DoubaoCoach:
         self.ptt_scan = ptt_scan
         self.input_device = input_device
         self.output_device = output_device
-        self.proactive = proactive
+        self.coach_mode = normalize_coach_mode(coach_mode, proactive)
+        self.proactive = self.coach_mode != "passive"
         self.log = log or LOG
 
         self.loop: asyncio.AbstractEventLoop | None = None
@@ -141,12 +147,19 @@ class DoubaoCoach:
         self.responding = False
         self._responding_since = 0.0
         self.peak_level = 0
+        self.bytes_sent = 0
+        self.voiced_chunks = 0
         self.mic_queue: asyncio.Queue[bytes] = asyncio.Queue()
         self._stopping = False
         self._hooks: list = []
         self._pending_task: asyncio.Task | None = None
         self._pending_at = 0.0
-        self._tracker = ProactiveTracker()
+        self._tracker = ProactiveTracker(mode=self.coach_mode)
+
+    def set_coach_mode(self, mode: str) -> None:
+        self.coach_mode = normalize_coach_mode(mode)
+        self.proactive = self.coach_mode != "passive"
+        self._tracker.set_mode(self.coach_mode)
 
     # ---------- 热键 ----------
 
@@ -189,21 +202,41 @@ class DoubaoCoach:
             self.player.clear()
             self.player.beep("start")
         self.peak_level = 0
+        self.bytes_sent = 0
+        self.voiced_chunks = 0
         self.recording = True
+        self._tracker.notify_user_activity()
         self._trigger_prefetch()
         self.log("● 录音中…")
 
     async def _stop_talking(self) -> None:
         try:
             self.recording = False
+            self._tracker.notify_user_activity()
             if self.ws is None:
                 return
+            min_bytes = MIC_RATE * 2 * MIN_COMMIT_MS // 1000
+            queued_chunks: list[bytes] = []
             while not self.mic_queue.empty():
-                await self._send(audio_frame(self.mic_queue.get_nowait(), self.session_id))
-            if self.peak_level < 300:
+                queued_chunks.append(self.mic_queue.get_nowait())
+            total_bytes = self.bytes_sent + sum(len(c) for c in queued_chunks)
+            if total_bytes < min_bytes:
+                if self._pending_task and not self._pending_task.done():
+                    self._pending_task.cancel()
+                await self._send(json_frame(515, {}, self.session_id))  # ClientInterrupt 清空上行残帧
+                self.log("（按键太短，已防误触忽略）")
+                return
+            if self.peak_level < 350 or self.voiced_chunks < 4:
+                if self._pending_task and not self._pending_task.done():
+                    self._pending_task.cancel()
                 if self.player:
                     self.player.beep("warn")
-                self.log("⚠ 几乎没收到声音（麦克风可能没开/离太远）。")
+                await self._send(json_frame(515, {}, self.session_id))
+                self.log("⚠ 未检测到有效人声（可能误触热键或麦克风未收音），本次零消耗跳过。")
+                return
+            for chunk in queued_chunks:
+                self.bytes_sent += len(chunk)
+                await self._send(audio_frame(chunk, self.session_id))
             # 若玩家说话时间超过 5 秒，松手时重新抓最新一帧覆盖旧预取
             if self._pending_task is None or time.monotonic() - self._pending_at > 5.0:
                 self._trigger_prefetch()
@@ -237,37 +270,10 @@ class DoubaoCoach:
             return ""
 
     @classmethod
-    def _compact_state(cls, state: dict) -> str:
-        """结构化压缩 JSON，确保在豆包 ChatRAGText 4K 上限内始终是合法完整的 JSON，绝不截断半截字符串。"""
-        text = json.dumps(state, ensure_ascii=False, separators=(",", ":"))
-        if len(text) > 3300:
-            slim = copy.deepcopy(state)
-            live = slim.get("liveGame")
-            if isinstance(live, dict):
-                if isinstance(live.get("recentEvents"), list):
-                    live["recentEvents"] = live["recentEvents"][-4:]
-                # 把装备对象简化为中文名字符串数组，大幅省字数同时保留全部有效装备信息
-                lp = live.get("localPlayer")
-                if isinstance(lp, dict) and isinstance(lp.get("items"), list):
-                    lp["items"] = [it.get("name") or it.get("itemId") for it in lp["items"] if isinstance(it, dict)]
-                for team in live.get("teams") or []:
-                    for p in (team.get("players") or []):
-                        if isinstance(p.get("items"), list):
-                            p["items"] = [it.get("name") or it.get("itemId") for it in p["items"] if isinstance(it, dict)]
-                        p.pop("summonerSpells", None)
-                        p.pop("position", None)
-            lg = slim.get("lastGame")
-            if isinstance(lg, dict):
-                me = lg.get("me")
-                if isinstance(me, dict):
-                    me.pop("damageBreakdown", None)
-                    me.pop("damageTakenBreakdown", None)
-            text = json.dumps(slim, ensure_ascii=False, separators=(",", ":"))
-            if len(text) > 3500 and isinstance(slim.get("liveGame"), dict):
-                slim["liveGame"].pop("recentEvents", None)
-                text = json.dumps(slim, ensure_ascii=False, separators=(",", ":"))
-        # 空间充裕时附带玩家英雄的当前版本技能冷却摘要
-        if len(text) < 2900:
+    def _compact_state(cls, state: dict, *, slim_proactive: bool = False) -> str:
+        """统一使用高信噪比压缩编码（通常仅 500~1400 字），玩家主动提问时再按需附一行当前英雄技能冷却。"""
+        text = compact_state_for_llm(state, slim_proactive=slim_proactive)
+        if not slim_proactive and len(text) < 2800 and isinstance(state, dict):
             champ = (((state.get("liveGame") or {}).get("localPlayer") or {}).get("championName")) or state.get("myChampion")
             brief = cls._hero_skill_brief(champ)
             if brief and len(text) + len(brief) <= 3500:
@@ -289,28 +295,23 @@ class DoubaoCoach:
             self.log("（战局数据没抓到，本次按普通聊天回答）")
             return
         stamp = format_state_stamp(state)
-        content = self._compact_state(state)
-        if state.get("myTeam") is not None and not state.get("liveGame"):
-            content = (
-                "注意：当前处于游戏加载或 2999 端口尚未就绪的过渡状态，暂时只有双方英雄阵容，未读到实时KDA/经济；"
-                "若需实时战况让玩家一句话口述，绝不编造数字。\n" + content
-            )
+        content = self._compact_state(state, slim_proactive=False)
         rag = json.dumps(
             [{
-                "title": f"当前最新实时数据 {stamp} 版本{dragon.version() or '未知'}",
+                "title": f"战局快照 {stamp}",
                 "content": content,
             }],
             ensure_ascii=False,
         )
         await self._send(json_frame(502, {"external_rag": rag}, self.session_id))  # ChatRAGText
 
-    async def _speak_proactively(self, prompt: str, state: dict | None = None) -> None:
+    async def _speak_proactively(self, prompt: str, state: dict | None = None, *, slim: bool = True) -> None:
         if state:
             stamp = format_state_stamp(state)
             rag = json.dumps(
                 [{
-                    "title": f"当前最新实时数据 {stamp} 版本{dragon.version() or '未知'}",
-                    "content": self._compact_state(state),
+                    "title": f"战局快照 {stamp}",
+                    "content": self._compact_state(state, slim_proactive=slim),
                 }],
                 ensure_ascii=False,
             )
@@ -322,16 +323,18 @@ class DoubaoCoach:
 
     async def _watcher(self) -> None:
         while True:
-            await asyncio.sleep(20)
+            await asyncio.sleep(self._tracker.poll_interval_sec())
             if self.responding and time.monotonic() - self._responding_since > 45:
                 self.responding = False
                 if self.player:
                     self.player.clear()
                 self.log("⚠ 回答超时已重置，请再问一次。")
-            if self.ws is None or not self.proactive:
+            if self.ws is None:
                 continue
             can_speak = not self.recording and not self.responding
-            action = await self._tracker.poll(can_speak=can_speak, log=self.log)
+            action = await self._tracker.poll(
+                can_speak=can_speak, log=self.log, mode=self.coach_mode
+            )
             if action["reset_ws"]:
                 try:
                     if self.ws is not None:
@@ -340,7 +343,9 @@ class DoubaoCoach:
                     pass
                 continue
             if action["prompt"]:
-                await self._speak_proactively(action["prompt"], action["state"])
+                await self._speak_proactively(
+                    action["prompt"], action["state"], slim=bool(action.get("slim", True))
+                )
 
     # ---------- 收发 ----------
 
@@ -355,17 +360,29 @@ class DoubaoCoach:
         if self.recording and self.loop is not None:
             data = bytes(indata)
             samples = memoryview(data).cast("h")
-            step = max(1, len(samples) // 50)
-            for i in range(0, len(samples), step):
-                v = abs(samples[i])
-                if v > self.peak_level:
-                    self.peak_level = v
+            n = len(samples)
+            if n > 0:
+                step = max(1, n // 40)
+                chunk_peak = 0
+                total_abs = 0
+                cnt = 0
+                for i in range(0, n, step):
+                    v = abs(samples[i])
+                    total_abs += v
+                    cnt += 1
+                    if v > chunk_peak:
+                        chunk_peak = v
+                if chunk_peak > self.peak_level:
+                    self.peak_level = chunk_peak
+                if chunk_peak >= 420 and (total_abs / max(1, cnt)) >= 140:
+                    self.voiced_chunks += 1
             self.loop.call_soon_threadsafe(self.mic_queue.put_nowait, data)
 
     async def _mic_sender(self) -> None:
         while True:
             chunk = await self.mic_queue.get()
             if self.recording:
+                self.bytes_sent += len(chunk)
                 await self._send(audio_frame(chunk, self.session_id))
 
     async def _receiver(self) -> None:
@@ -434,13 +451,10 @@ class DoubaoCoach:
         self._hooks.append(keyboard.on_release_key(self.ptt_scan, self._on_ptt_release))
 
         try:
-            shop = await asyncio.to_thread(dragon.shop_items)
-            patch = shop.get("patchVersion") or await asyncio.to_thread(dragon.version)
-            if patch:
-                self.log(f"游戏版本已同步: {patch}")
-                self.instructions += f"\n当前游戏版本是 {patch}，你记忆里晚于该版本的机制可能已改动。"
-        except Exception:
-            pass
+            digest = await asyncio.to_thread(sync_startup_version_digest, self.log)
+            self.instructions += "\n\n" + digest
+        except Exception as exc:
+            self.log(f"⚠ 游戏版本知识同步降级为内置基线: {exc}")
 
         headers = {
             "X-Api-App-ID": self.app_id,

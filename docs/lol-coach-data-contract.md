@@ -186,7 +186,23 @@
     "enemyVoidgrubs": 0,
     "myTurrets": 1,
     "enemyTurrets": 0,
+    "myInhibsTaken": 0,
+    "enemyInhibsTaken": 0,
     "dragonSoulClaimed": false
+  },
+  "laneStructures": {
+    "enemyFrontline": {
+      "上路": "一塔",
+      "中路": "二塔",
+      "下路": "一塔"
+    },
+    "myFrontline": {
+      "上路": "一塔",
+      "中路": "一塔",
+      "下路": "一塔"
+    },
+    "enemyOuterTurretsStanding": ["上路", "下路"],
+    "downInhibitors": []
   },
   "objectiveTimers": [
     {
@@ -198,18 +214,25 @@
     },
     {
       "name": "峡谷先锋",
-      "spawnsInSec": 240,
-      "spawnsInText": "04:00",
-      "atGameTime": "14:00"
+      "spawnsInSec": 300,
+      "spawnsInText": "05:00",
+      "atGameTime": "15:00"
     },
     {
       "name": "男爵",
-      "spawnsInSec": 900,
-      "spawnsInText": "15:00",
-      "atGameTime": "25:00"
+      "spawnsInSec": 600,
+      "spawnsInText": "10:00",
+      "atGameTime": "20:00"
     }
   ],
+  "tacticalAction": [
+    "转线换塔：你原本所在中路敌方一塔已拔，避免单线过河深带被抓，优先转去敌方上路推一塔解放地图"
+  ],
+  "activePatchChanges": [
+    "九尾妖狐 -> 26.24: ..."
+  ],
   "map": "Map11",
+  "mapTerrain": "标准峡谷",
   "gameMode": "CLASSIC",
   "localPlayer": {
     "championName": "九尾妖狐",
@@ -223,6 +246,31 @@
       "current": 1120,
       "max": 1350,
       "pct": 83
+    },
+    "resource": {
+      "type": "MANA",
+      "current": 520,
+      "max": 840,
+      "pct": 62
+    },
+    "abilities": {
+      "Q": 5,
+      "W": 1,
+      "E": 2,
+      "R": 1,
+      "ultLearned": true
+    },
+    "visionGear": {
+      "trinket": "侦查守卫",
+      "hasControlWard": true
+    },
+    "laneMatchup": {
+      "opponent": "影流之主",
+      "levelDiff": 0,
+      "itemsGoldDiff": 200,
+      "opponentIsDead": false,
+      "opponentRespawnSec": 0,
+      "opponentItems": ["星蚀"]
     },
     "score": {
       "kills": 2,
