@@ -138,6 +138,8 @@ class QwenCoach(VoiceCoach):
         )
         self._last_sent_instructions = proactive_inst
         self._proactive_dirty = True
+        self.responding = True
+        self._responding_since = __import__("time").monotonic()
         await self._send({"type": "session.update", "session": {"instructions": proactive_inst}})
         await self._send({"type": "response.create"})
 

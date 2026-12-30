@@ -634,7 +634,7 @@ def test_combat_lock_build_plan_roles_and_log_persistence() -> None:
     # A. 禁说「好的」与禁提已删「秒表」写入三家共用底座指令
     inst = vc.build_instructions("复杂", voice="coral", has_tools=True)
     assert "严禁出现“好的”二字" in inst and "秒表/完美时机" in inst, inst
-    assert "严禁说『给XX路施压』" in inst, inst
+    assert "『稳住节奏』" in inst and "『给XX路施压』" in inst, inst
 
     # B. 本地对话日志落盘与密钥自动脱敏
     with tempfile.TemporaryDirectory() as tmpd:
@@ -671,7 +671,7 @@ def test_combat_lock_build_plan_roles_and_log_persistence() -> None:
         bag,
         [{"championName": "沙漠玫瑰", "itemsGold": 14000}, {"championName": "离群之刺", "itemsGold": 11000}],
     )
-    assert "锁定在合:死亡之舞" in plan and "严禁改口" in plan, plan
+    assert "锁定在合:死亡之舞" in plan and "差275g合成" in plan and "要魔抗出:自然之力" in plan, plan
 
     # E. 大逆风(-6400金)打野诺手：非龙魂小龙刷前绝不叫他去小龙坑埋伏或推兵线，必须建议放龙换发育
     tips_def = server.build_tactical_guidance(
@@ -727,6 +727,46 @@ def test_combat_lock_build_plan_roles_and_log_persistence() -> None:
         asyncio.run(_check_combat_lock())
     finally:
         vc.call_tool = orig_call
+
+    # G. 2999 装备价格必须取商店完整总价而非合成差价（挺进破坏者 raw.price=750 -> 实际总价 >=3000）
+    stride_norm = server.normalize_live_item({"itemID": 6631, "displayName": "挺进破坏者", "price": 750, "count": 1, "slot": 0}, 0)
+    assert stride_norm and stride_norm["totalPrice"] >= 3000, stride_norm
+
+    # H. 新版地图物件名未匹配旧数字后缀（tier="防御塔"）时，按上/中/下外塔到内塔物理顺序精准递进，绝不失明报假一塔
+    tower_evs = [
+        {"type": "TurretKilled", "timeSec": 760, "structure": {"kind": "防御塔", "tier": "防御塔", "lane": "上路", "ownerSide": "enemyTeam"}},
+        {"type": "TurretKilled", "timeSec": 890, "structure": {"kind": "防御塔", "tier": "防御塔", "lane": "中路", "ownerSide": "enemyTeam"}},
+        {"type": "TurretKilled", "timeSec": 960, "structure": {"kind": "防御塔", "tier": "防御塔", "lane": "下路", "ownerSide": "enemyTeam"}},
+        {"type": "TurretKilled", "timeSec": 1080, "structure": {"kind": "防御塔", "tier": "防御塔", "lane": "中路", "ownerSide": "enemyTeam"}},
+    ]
+    ls = server.summarize_lane_structures(1150.0, tower_evs)
+    assert ls["enemyOuterTurretsStanding"] == [], ls
+    assert ls["enemyFrontline"] == {"上路": "二塔", "中路": "高地塔", "下路": "二塔"}, ls
+    assert ls["destroyedEnemyTurrets"] == {"上路": ["一塔"], "中路": ["一塔", "二塔"], "下路": ["一塔"]}, ls
+
+    # I. 三件套诺手（挺进+反甲+亡板）绝不倒退推第一件穿甲幽梦，且时间刺客识别为法伤、明确列出真魔抗自然之力与棘刺背心无魔抗提示
+    three_items_bag = [
+        {"itemId": name_to_id["挺进破坏者"], "name": "挺进破坏者", "slot": 0},
+        {"itemId": name_to_id["荆棘之甲"], "name": "荆棘之甲", "slot": 1},
+        {"itemId": name_to_id["亡者的板甲"], "name": "亡者的板甲", "slot": 2},
+        {"itemId": name_to_id["轻灵之靴"], "name": "轻灵之靴", "slot": 3},
+    ]
+    ekko_ap = [{"championName": "时间刺客", "itemsGold": 8500, "items": [{"itemId": name_to_id["影焰"], "name": "影焰"}]}]
+    late_plan = meta_sync.plan_coherent_build("诺克萨斯之手", "打野", three_items_bag, ekko_ap)
+    assert "常规下一件:幽梦之灵" not in late_plan, late_plan
+    assert "防法伤" in late_plan and "要魔抗出:" in late_plan and "棘刺背心是纯护甲无魔抗" in late_plan, late_plan
+
+    # J. 玩家赛后刚按键提问时，自动赛后复盘必须礼让不抢话，杜绝 active response 撞车报错
+    tr_post = vc.ProactiveTracker(mode="active")
+    tr_post.review_pending = True
+    tr_post.notify_user_activity()
+    orig_c2 = vc.call_tool
+    try:
+        vc.call_tool = lambda name, args=None: {"phase": "post_game", "liveGame": None}
+        r_yield = asyncio.run(tr_post.poll(can_speak=True, log=lambda m: None))
+        assert r_yield["prompt"] is None, f"玩家刚提问后 18 秒内自动复盘严禁插嘴撞车: {r_yield}"
+    finally:
+        vc.call_tool = orig_c2
 
 
 if __name__ == "__main__":

@@ -46,9 +46,9 @@ DEFAULT_OBJECTIVE_RULES: dict[str, int] = {
 SEASON_26_CORE_DIGEST = (
     "[当前赛季峡谷铁律]\n"
     "1.已删机制与旧装(严禁提及):秒表/完美时机(早已彻底删除,只有中娅沙漏与探索者的护臂,绝无秒表)、厄塔汗/阿塔汗、血玫瑰、抢占先机三级鞋任务、神话装(狂风/神圣分离者/暗行者/渴血等)、石像鬼石板甲、旧打野刀。\n"
-    "2.时间轴:00:30出兵;05:00小龙(5m刷,满4龙魂后6m刷远古龙);08:00单波3巢虫(不重生,14:45退);15:00先锋(眼6sCD,19:45退);20:00男爵(6m刷,20m塔减双抗);一血+100g/一血塔+300g;基础暴击200%。\n"
+    "2.时间轴与方位:大龙/先锋/巢虫在【上半区河道】，小龙/远古龙在【下半区河道】(绝无上半区小龙);00:30出兵;05:00小龙(5m刷,满4龙魂后6m刷远古龙);08:00单波3巢虫(不重生,14:45退);15:00先锋(眼6sCD,19:45退);20:00男爵(6m刷,20m塔减双抗);一血+100g/一血塔+300g;基础暴击200%。\n"
     "3.五位置分路任务(本路行动双倍进度):上单20级上限+经验加速+解封TP(自带TP落地30%血盾);中单免费升3级鞋+4秒快回城;下路+300g+补兵击杀加钱+独立鞋栏(真六神装);打野宠物进化1400惩戒+野河移速;辅助真眼专栏+40g真眼。\n"
-    "4.推塔视野:塔带晶化增生与三段镀层(破层触发附近英雄双抗壁垒,宜趁无人吃镀层);视野用精灵之光增幅点;14m或破塔后家园卫士直达兵线后。"
+    "4.推塔视野:每路外塔按一塔→二塔→高地塔→水晶→门牙塔顺序逐座推进;塔带晶化增生与三段镀层;视野用精灵之光增幅点;14m或破塔后家园卫士直达兵线后。"
 )
 
 # 公告正文遇到这些非排位峡谷章节标题立即截断，绝不把大乱斗/娱乐模式数值混进排位教练
@@ -783,13 +783,38 @@ def _score_component_match(target_id: int, bag_comp_ids: list[int], recipes: dic
     return matched_gold, matched_names, rem_cost
 
 
+def _infer_player_damage_type(player: dict[str, Any], recipes: dict[int, dict]) -> str:
+    """优先从敌方实际已出装备判断真实伤害类型（AP/AD），其次回退英雄档案，杜绝把出影焰/法棒的时间刺客误标为物理。"""
+    ap_score = 0
+    ad_score = 0
+    for it in (player.get("items") or []):
+        iid = int((it.get("itemId") if isinstance(it, dict) else 0) or 0)
+        desc = ((recipes.get(iid) or {}).get("desc") or "")
+        nm = (it.get("name") if isinstance(it, dict) else str(it)) or ""
+        if "法术强度" in desc or any(w in nm for w in ("大棒", "典籍", "卢登", "影焰", "兰德里", "中娅", "死亡之帽", "风暴狂涌", "虚空之杖", "纳什", "巫妖", "残疫", "火炬", "黎明")):
+            ap_score += 2
+        if "攻击力" in desc or "穿甲" in desc or any(w in nm for w in ("暴风", "十字镐", "长剑", "无尽", "收集者", "海妖", "破败", "多米尼克", "幽梦", "星蚀", "狂妄", "黑切", "挺进")):
+            ad_score += 2
+    if ap_score > ad_score:
+        return "AP"
+    if ad_score > ap_score:
+        return "AD"
+    cid = dragon.champion_id_by_name(player.get("championName"))
+    prof = dragon.champion_profile(cid) if cid else None
+    return (prof or {}).get("damageType") or "AD"
+
+
+# 前期起手输出/节奏型第一件集合：当玩家已出满 >=2 件成装且包里无穿甲散件时，不再倒退回第一件推荐穿甲起手装
+_EARLY_FIRST_SLOT_ONLY = {"幽梦之灵", "机会", "狂妄", "电震涡流剑"}
+
+
 def plan_coherent_build(
     champ_name: str | None,
     position_zh: str | None,
     my_items: list[dict[str, Any]],
     enemy_players: list[dict[str, Any]] | None = None,
 ) -> str:
-    """结合国服主流出装池 + 玩家背包已有成装与散件 + 敌方最肥伤害类型，输出唯一连贯、禁止反复横跳的出装路线。"""
+    """结合国服主流出装池 + 玩家背包已有成装与散件 + 敌方真实伤害类型，输出连贯出装主线与明确的护甲/魔抗双分支备选。"""
     if not champ_name:
         return ""
     guide = get_champion_build_guide(champ_name, position_zh)
@@ -824,17 +849,25 @@ def plan_coherent_build(
             cnt = max(1, int(it.get("count") or 1))
             bag_comp_ids.extend([iid] * cnt)
 
-    chosen_core = core_paths[0] if core_paths else popular_pool[:3]
+    # 1) 优先按玩家【第一件已做成装】锁定主线（若第一件已出挺进破坏者，即使后面补了亡者的板甲，也绝不倒退叫玩家回头补第一件起手的幽梦之灵！）
+    chosen_core = list(core_paths[0]) if core_paths else list(popular_pool[:3])
     if owned_full_ids and core_paths:
-        for seq in core_paths:
-            if any(oid in seq for oid in owned_full_ids):
-                chosen_core = seq
-                break
-        else:
-            if owned_full_ids[0] in popular_pool:
-                rest = [x for x in chosen_core if x not in owned_full_ids]
-                chosen_core = [owned_full_ids[0]] + rest[:2]
+        first_owned = owned_full_ids[0]
+        matched_first = next((seq for seq in core_paths if first_owned in seq), None)
+        if matched_first:
+            chosen_core = list(matched_first)
+        elif first_owned in popular_pool:
+            # 玩家首件出了主流池里的另一件核心起手装（如挺进破坏者替代幽梦之灵），用它替换第一槽位保持向后推进！
+            tail = [x for x in chosen_core[1:] if x not in owned_full_ids]
+            if len(tail) < 2:
+                for x in popular_pool:
+                    if x != first_owned and x not in owned_full_ids and x not in tail:
+                        tail.append(x)
+                    if len(tail) >= 2:
+                        break
+            chosen_core = [first_owned] + tail[:2]
 
+    # 若玩家已拥有 >=2 件成装，过滤掉尚未购买任何散件的纯前期起手第一件（如 25 分钟三件套后不再推幽梦之灵）
     in_progress_str = ""
     locked_next_id: int | None = None
     candidate_targets = [x for x in (chosen_core + popular_pool) if x not in owned_full_ids]
@@ -855,7 +888,31 @@ def plan_coherent_build(
             _, _, _, best_tid, best_mnames, best_rem = scored[0]
             locked_next_id = best_tid
             tname = (recipes.get(best_tid) or {}).get("name") or dragon.item_name(best_tid) or str(best_tid)
-            in_progress_str = f"锁定在合:{tname}(包里已有{'+'.join(best_mnames)},差{best_rem}g合成,严禁改口换装备)"
+            in_progress_str = f"锁定在合:{tname}(包里已有{'+'.join(best_mnames)},差{best_rem}g合成)"
+
+    # 2) 从英雄主流池+职业标准防装中同时提炼【真护甲备选】与【真魔抗备选】，彻底杜绝把棘刺背心当魔抗或玩家要魔抗时硬怼幽梦！
+    cid = dragon.champion_id_by_name(champ_name)
+    prof = dragon.champion_profile(cid) if cid else {}
+    tags = (prof or {}).get("tags") or []
+    is_ap_hero = (prof or {}).get("damageType") == "AP"
+    is_marksman = "Marksman" in tags and "Fighter" not in tags
+
+    mr_choices: list[str] = []
+    ar_choices: list[str] = []
+    for pid in popular_pool:
+        if pid in owned_full_ids:
+            continue
+        desc = (recipes.get(pid) or {}).get("desc") or ""
+        nm = (recipes.get(pid) or {}).get("name") or ""
+        if ("魔法抗性" in desc or nm in ("自然之力", "振奋盔甲", "玛莫提乌斯之噬", "败魔", "女妖面纱", "深渊面具", "智慧末刃", "水银弯刀")) and nm not in mr_choices:
+            mr_choices.append(nm)
+        if ("护甲" in desc or nm in ("死亡之舞", "亡者的板甲", "兰顿之兆", "荆棘之甲", "中娅沙漏", "守护天使", "冰脉护手", "骑士之誓")) and nm not in ar_choices:
+            ar_choices.append(nm)
+
+    if not mr_choices:
+        mr_choices = ["女妖面纱"] if is_ap_hero else (["玛莫提乌斯之噬", "智慧末刃"] if is_marksman else ["自然之力", "振奋盔甲"])
+    if not ar_choices:
+        ar_choices = ["中娅沙漏"] if is_ap_hero else (["守护天使"] if is_marksman else ["死亡之舞", "兰顿之兆"])
 
     counter_note = ""
     if enemy_players:
@@ -867,49 +924,43 @@ def plan_coherent_build(
         top_foe = sorted_foes[0] if sorted_foes else None
         if top_foe and int(((top_foe.get("economy") or {}).get("itemsGold")) or top_foe.get("itemsGold") or 0) >= 2400:
             foe_name = top_foe.get("championName") or ""
-            foe_cid = dragon.champion_id_by_name(foe_name)
-            foe_prof = dragon.champion_profile(foe_cid) if foe_cid else None
-            dmg_type = (foe_prof or {}).get("damageType") or "AD"
-            want_kw = ("魔抗", "魔法") if dmg_type == "AP" else ("护甲", "暴击", "流血")
-            for pid in popular_pool:
-                if pid in owned_full_ids or pid == locked_next_id:
-                    continue
-                desc = (recipes.get(pid) or {}).get("desc") or ""
-                nm = (recipes.get(pid) or {}).get("name") or ""
-                if any(k in desc for k in want_kw) or (
-                    dmg_type == "AP" and nm in ("自然之力", "玛莫提乌斯之噬", "败魔", "女妖面纱", "振奋盔甲")
-                ) or (
-                    dmg_type != "AP" and nm in ("死亡之舞", "亡者的板甲", "兰顿之兆", "中娅沙漏", "荆棘之甲", "守护天使")
-                ):
-                    tag = "防法伤" if dmg_type == "AP" else "防物理"
-                    counter_note = f"针对{foe_name}({tag})主流备选:{nm}"
-                    break
+            dmg_type = _infer_player_damage_type(top_foe, recipes)
+            pick = mr_choices[0] if dmg_type == "AP" else ar_choices[0]
+            tag = "防法伤" if dmg_type == "AP" else "防物理"
+            counter_note = f"头号威胁{foe_name}({tag})针对装:{pick}"
 
     core_names = [(recipes.get(i) or {}).get("name") or dragon.item_name(i) or str(i) for i in chosen_core]
-    remaining_core = [
-        (recipes.get(i) or {}).get("name") or dragon.item_name(i) or str(i)
-        for i in chosen_core
-        if i not in owned_full_ids and i != locked_next_id
-    ]
-    pool_extra = [
-        (recipes.get(i) or {}).get("name") or dragon.item_name(i) or str(i)
-        for i in popular_pool
-        if i not in chosen_core and i not in owned_full_ids and i != locked_next_id
-    ][:3]
+    remaining_core = []
+    for i in chosen_core:
+        if i in owned_full_ids or i == locked_next_id:
+            continue
+        nm = (recipes.get(i) or {}).get("name") or dragon.item_name(i) or str(i)
+        if len(owned_full_ids) >= 2 and nm in _EARLY_FIRST_SLOT_ONLY:
+            continue
+        remaining_core.append(nm)
+    if not remaining_core:
+        for i in popular_pool:
+            if i in owned_full_ids or i == locked_next_id:
+                continue
+            nm = (recipes.get(i) or {}).get("name") or dragon.item_name(i) or str(i)
+            if len(owned_full_ids) >= 2 and nm in _EARLY_FIRST_SLOT_ONLY:
+                continue
+            remaining_core.append(nm)
+            if len(remaining_core) >= 2:
+                break
 
     parts: list[str] = []
     if in_progress_str:
         parts.append(in_progress_str)
-    parts.append(f"国服主流主线:{'→'.join(core_names)}")
+    parts.append(f"主流路线:{'→'.join(core_names)}")
     if remaining_core and not in_progress_str:
-        parts.append(f"下一件目标:{remaining_core[0]}")
+        parts.append(f"常规下一件:{remaining_core[0]}")
     if not has_tier2_boots and boot_ids:
         bnames = [(recipes.get(b) or {}).get("name") or dragon.item_name(b) for b in boot_ids[:2]]
         bnames = [b for b in bnames if b]
         if bnames:
-            parts.append(f"主流鞋:{'/'.join(bnames)}")
+            parts.append(f"鞋:{'/'.join(bnames)}")
     if counter_note:
         parts.append(counter_note)
-    elif pool_extra:
-        parts.append(f"主流可选:{'/'.join(pool_extra)}")
+    parts.append(f"要魔抗出:{'/'.join(mr_choices[:2])}(散件负极斗篷)｜要护甲出:{'/'.join(ar_choices[:2])}(棘刺背心是纯护甲无魔抗)")
     return "｜".join(parts)

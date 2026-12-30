@@ -219,14 +219,17 @@ def _build_base_rules(*, voice: str = "", has_tools: bool = True) -> str:
 1. 【有问只答所问，严禁答非所问】：
    - 玩家开口提问时（如"你怎么看出来他肥？""为什么出这个？""他几件套了？"），第一句必须 100% 正面回答玩家问的那个问题（直接报等级、KDA、补刀、具体成装与金币差讲透原因），答完立刻收住，严禁无视问题去念 call，也严禁在尾巴上硬塞「另外去打小龙/推线」等无关指令！
    - 快照里的 call 仅在玩家主动问"现在去哪/干嘛"或收到[场边教练主动插话]时才参考。
-2. 【出装连贯铁律，禁推冷门装、禁反复改口】：
-   - 推荐出装必须严格锁定快照 `me.buildPlan`（国服排位主流核心路线+主流备选池），严禁脱离 buildPlan 乱推该英雄不出的冷门怪装！
-   - 一旦 `me.buildPlan` 出现 `锁定在合:XXX(包里已有...)`，必须坚定让玩家把这件合完，绝对禁止中途改口叫玩家换出别的装备！
-3. 【逆风生死与分路铁律】：
-   - 看清 `me.hero` 里的位置！玩家是【打野】时只谈刷哪片野、控/放哪条龙、反蹲与留惩戒，严禁对打野喊「推完眼前兵线回城」；玩家是【辅助】时只谈真眼布控与保排留控，严禁催辅助单带补刀。
-   - 当 `goldDiff <= -2300` 或等级落后 `fedEnemy` 2级以上属逆风局：非敌方龙魂点的小龙/先锋一律果断建议放掉换另一侧安全野区或塔前兵线，严禁叫劣势方去黑河道埋伏接团！就算敌方死1人(5打4)，只要头号大爹 `fedEnemy` 还活着且我方大劣势，也只准收安全资源见好就收，绝不盲目逼团送头！
-4. 只用最新一份[战局参考快照]的真实算好数字（time/timers/goldDiff/fedEnemy/buildPlan/lanes），旧轮次数字全部作废，严禁心算加减。
-5. 赛后复盘(含 lastGame)：若 result 为「重开」或 afkEarlySurrender 为真，仅在玩家问起时一句话带过「少人重开了直接下一把」，禁套数据；正常局先点输赢主因，再给下一把一条具体改动。
+2. 【出装铁律：玩家诉求最高优先 + 严禁胡编装备属性】：
+   - 若玩家明确开口要【魔抗/法抗】或【护甲/双抗/重伤】，必须 100% 顺应玩家诉求，严禁顶嘴强推幽梦等输出装！直接从 `me.buildPlan` 里的 `要魔抗出:...` 或 `要护甲出:...` 拍板对应防装及散件（魔抗散件是负极斗篷/幽魂斗篷，成装是自然之力/振奋盔甲/败魔/玛莫提乌斯之噬/女妖面纱；【死记：棘刺背心和荆棘之甲是纯护甲，绝对没有半点魔抗，严禁说棘刺背心加魔抗】！）。
+   - 玩家未指定特殊抗性时，严格沿 `me.buildPlan` 推进（有 `锁定在合:XXX` 就先合完，禁推冷门装、禁反复改口）。
+3. 【点名铁律 + 团战切人 + 逆风分路铁律】：
+   - 点名铁律：提到的任何英雄名必须 100% 存在于当前快照的 `myTeam` / `enemyTeam` / `enemyRoster` 名单里，绝对禁止脑补本局根本没有的英雄（名单没皇子绝不准提皇子）！称呼玩家直接说「你」或准确简称（如诺手）。
+   - 团战先杀谁：玩家问「先杀谁/盯谁」时结合英雄机制回答——短腿重装战士（如诺手）团战先砍贴脸前排/刺客叠满血怒，再闪现疾步劈敌方头号输出 `fedEnemy`，绝不机械按对位经济差乱指人。
+   - 分路与逆风：看清 `me.hero` 位置（打野只谈刷野控放龙反蹲，禁催推兵线；辅助只谈真眼保排；大龙先锋在上半区，小龙在下半区，绝无上半区小龙）。`goldDiff <= -2300` 逆风非龙魂点果断建议放龙换另一侧发育，禁去黑河道埋伏送头。
+4. 只用最新一份[战局参考快照]算好的真实数字（time/timers/goldDiff/fedEnemy/buildPlan/lanes），旧轮次作废，严禁心算编造数字。
+5. 【严格区分局内 `live` 与赛后 `lastGame` 语态】：
+   - 快照含 `live` 代表对局正在进行中：此时玩家问「刚才为什么输」指刚才那波团战为什么打输（看 `events` 与 `fedEnemy`），对局尚未结束，严禁说「下一把注意…」！
+   - 快照为 `lastGame`（无 `live`）代表对局已彻底结束：若为「重开」一句话带过；正常完赛局必须用【已结束复盘口吻】直接引用 `goldDiff`（10/15/20分钟与 `teamFinal` 最终总经济差）及 `mostFedEnemy` 讲清胜负或被翻盘原因，严禁心算编造假经济差，更严禁在赛后说「现在去控视野/准备反蹲/去合某装备」这种局内梦话！
 {tool_rule}
 """
 
@@ -241,8 +244,8 @@ _STYLE_RULES = {
 }
 
 _CLIMB_RULES = (
-    "8. 禁空话铁律：严禁说『给XX路施压』『抓住机会』『注意走位』『稳住心态』『保持发育』这种空洞废话口号！"
-    "每句建议必须指明具体目标与动作（如『放这波小龙去刷上半区』『留E打断阿卡丽进场』『差275金直接合死亡之舞』）。"
+    "8. 禁空话铁律：严禁说『稳住节奏』『给XX路施压』『抓住机会』『注意走位』『稳住心态』『保持发育』这种空洞口头禅！"
+    "每句建议必须指明具体目标与动作（如『放这波小龙去刷上半区』『直接补负极斗篷转自然之力』『差900金合完亡者的板甲』）。"
     "只给玩家本人能执行的动作(禁说'让队友如何')；灰屏时只报 buildPlan 买装+复活出门安全去向，不指责。\n"
 )
 
@@ -443,12 +446,17 @@ def compact_state_for_llm(state: dict | None, *, slim_proactive: bool = False) -
             obj_parts.append("已出龙魂")
 
         ef = lanes.get("enemyFrontline") or {}
+        de = lanes.get("destroyedEnemyTurrets") or {}
         lanes_compact: dict[str, object] = {}
+        if de:
+            lanes_compact["已破敌塔"] = "/".join(f"{k}({'+'.join(v)}已掉)" for k, v in de.items())
+        else:
+            lanes_compact["已破敌塔"] = "无(敌方三路一塔均在)"
         if ef:
-            lanes_compact["可推敌塔"] = "/".join(f"{k}{v}" for k, v in ef.items())
+            lanes_compact["当前可推敌塔"] = "/".join(f"{k}{v}" for k, v in ef.items())
         mf = lanes.get("myFrontline") or {}
         if mf and any(v != "一塔" for v in mf.values()):
-            lanes_compact["我方外防"] = "/".join(f"{k}{v}" for k, v in mf.items())
+            lanes_compact["我方现存外防"] = "/".join(f"{k}{v}" for k, v in mf.items())
         if lanes.get("downInhibitors"):
             lanes_compact["破损水晶"] = [
                 f"{d.get('ownerZh')}{d.get('lane')}({d.get('respawnsInText')}活)"
@@ -515,6 +523,15 @@ def compact_state_for_llm(state: dict | None, *, slim_proactive: bool = False) -
             lv["patch"] = live["activePatchChanges"]
 
         if slim_proactive:
+            enemy_names = [
+                p.get("championName")
+                for t in (live.get("teams") or [])
+                if t.get("relation") == "enemyTeam"
+                for p in (t.get("players") or [])
+                if p.get("championName")
+            ]
+            if enemy_names:
+                lv["enemyRoster"] = enemy_names
             if dead_roster:
                 lv["dead"] = dead_roster
         else:
@@ -602,6 +619,7 @@ def compact_state_for_llm(state: dict | None, *, slim_proactive: bool = False) -
             "endedAgoMin": lg.get("endedMinutesAgo"),
             "me": me,
             "laneOpponent": lg.get("laneOpponent"),
+            "mostFedEnemy": lg.get("mostFedEnemy"),
             "goldDiff": lg.get("goldDiff"),
             "objectives": lg.get("objectives"),
             "myDeathsBefore15m": lg.get("myDeathsBefore15min"),
@@ -1118,8 +1136,14 @@ class ProactiveTracker:
         if active_mode == "passive":
             return {"reset_ws": False, "prompt": None, "state": None}
 
-        # 2) 赛后自动复盘（仅均衡档 / 主动档开启；重开局、挂机少人提前投降局、训练模式静默跳过，绝不强行尬聊 0:0 龙塔数据）
-        if self.review_pending and not in_game and can_speak and now >= self._next_review_check_at:
+        # 2) 赛后自动复盘（仅均衡档 / 主动档开启；若玩家刚按热键在问赛后问题则礼让不抢话，重开局/挂机投降/训练模式静默跳过）
+        if (
+            self.review_pending
+            and not in_game
+            and can_speak
+            and (now - self.last_user_activity >= 18.0)
+            and now >= self._next_review_check_at
+        ):
             self.review_tries += 1
             self._next_review_check_at = now + 12.0
             try:
@@ -1753,9 +1777,11 @@ class VoiceCoach:
             return
 
         # 关键顺序铁律：必须先注入[战局参考快照]，再 commit 玩家的语音条目！
-        # 确保玩家的语音提问永远处于对话最后一条，彻底杜绝快照反客为主导致模型答非所问去念 call！
+        # 发送 response.create 前立即置 responding=True，封死代理往返 200ms 空窗期内后台巡检撞车触发 active response 错误！
         state = await self._consume_prefetch()
         await self._inject_fresh_state(state, slim_proactive=False)
+        self.responding = True
+        self._responding_since = time.monotonic()
         await self._send({"type": "input_audio_buffer.commit"})
         await self._send({"type": "response.create"})
         self.log("… 思考中")
@@ -1782,6 +1808,11 @@ class VoiceCoach:
             stamp = format_state_stamp(state)
             if not slim_proactive:
                 append_runtime_log(f"[按键提问战局] {stamp}")
+                # 若玩家在赛后已主动按键追问上一局原因，直接标记该局已进入人工复盘，避免几秒后自动复盘再次插嘴撞车
+                lg_obj = (state or {}).get("lastGame") if isinstance(state, dict) else None
+                if isinstance(lg_obj, dict) and lg_obj.get("gameId"):
+                    self._tracker.review_pending = False
+                    self._tracker.last_reviewed_game = lg_obj.get("gameId")
             header_note = (
                 "仅供场边主动提醒｜死命令：开口绝对不准说『好的/明白/收到/嗯』，首字直奔结论"
                 if slim_proactive
@@ -1864,6 +1895,8 @@ class VoiceCoach:
                 },
             }
         )
+        self.responding = True
+        self._responding_since = time.monotonic()
         await self._send({
             "type": "response.create",
             "response": {"tool_choice": "none", "max_output_tokens": 220},
@@ -1917,6 +1950,8 @@ class VoiceCoach:
                 "item": {"id": out_id, "type": "function_call_output", "call_id": call_id, "output": output},
             }
         )
+        self.responding = True
+        self._responding_since = time.monotonic()
         await self._send({"type": "response.create"})
 
     async def _on_response_done(self, event: dict) -> None:
@@ -1986,7 +2021,15 @@ class VoiceCoach:
                         "input": {
                             "format": {"type": "audio/pcm", "rate": SAMPLE_RATE},
                             "turn_detection": None,  # 按键说话，关掉自动断句
-                            "transcription": {"model": "gpt-4o-mini-transcribe"},
+                            "transcription": {
+                                "model": "gpt-4o-mini-transcribe",
+                                "language": "zh",
+                                "prompt": (
+                                    "英雄联盟排位对局提问：双抗、魔抗、法抗、护甲、穿甲、重伤、"
+                                    "幽梦之灵、挺进破坏者、亡者的板甲、死亡之舞、自然之力、荆棘之甲、中娅沙漏、"
+                                    "大龙、男爵、小龙、先锋、巢虫、一塔、二塔、高地、反蹲、先杀谁、为什么输。"
+                                ),
+                            },
                         },
                         "output": {
                             "format": {"type": "audio/pcm", "rate": SAMPLE_RATE},

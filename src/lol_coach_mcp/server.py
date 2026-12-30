@@ -568,8 +568,11 @@ def normalize_live_item(raw: dict[str, Any], index: int) -> dict[str, Any] | Non
         return None
     iid = int(item_id)
     count = max(1, int(raw.get("count") or 1))
+    # 2999 实时接口返回的 raw["price"] 是最后一步【合成差价】(如挺进破坏者仅报 750 而非总价 3300)，
+    # 必须取商店完整总价 dragon.item_price(iid) 与 raw["price"] 的较大值，否则成装经济会被严重低估！
     raw_price = raw.get("price")
-    unit_price = int(raw_price) if isinstance(raw_price, (int, float)) and raw_price > 0 else dragon.item_price(iid)
+    raw_p = int(raw_price) if isinstance(raw_price, (int, float)) and raw_price > 0 else 0
+    unit_price = max(dragon.item_price(iid), raw_p)
     return {
         "itemId": iid,
         "name": _lcu_names("item").get(iid) or dragon.item_name(iid) or raw.get("displayName"),
@@ -781,22 +784,29 @@ def _parse_structure_id(raw_id: Any, my_side: str | None) -> dict[str, str] | No
         owner_team = "CHAOS"
 
     lane = None
-    if re.search(r"_(?:L|L1)(?:_|$)", up):
+    if re.search(r"_(?:L|L1|TOP)(?:_|$)", up):
         lane = "上路"
-    elif re.search(r"_(?:C|C1)(?:_|$)", up):
+    elif re.search(r"_(?:C|C1|MID|MIDDLE)(?:_|$)", up):
         lane = "中路"
-    elif re.search(r"_(?:R|R1)(?:_|$)", up):
+    elif re.search(r"_(?:R|R1|BOT|BOTTOM)(?:_|$)", up):
         lane = "下路"
 
     kind = "水晶" if ("INHIB" in up or "BARRACKS" in up) else "防御塔"
     tier = kind
     if kind == "防御塔":
-        m_num = re.search(r"_0?([1-5])(?:_|$)", up)
-        idx = int(m_num.group(1)) if m_num else 0
-        if lane == "中路":
-            tier = {5: "一塔", 4: "二塔", 3: "高地塔", 2: "门牙塔", 1: "门牙塔"}.get(idx, "防御塔")
+        if "OUTER" in up:
+            tier = "一塔"
+        elif "INNER" in up:
+            tier = "二塔"
+        elif "NEXUS" in up or "SHRINE" in up:
+            tier = "门牙塔"
         else:
-            tier = {3: "一塔", 2: "二塔", 1: "高地塔"}.get(idx, "防御塔")
+            m_num = re.search(r"_(?:P)?0?([1-5])(?:_|$)", up)
+            idx = int(m_num.group(1)) if m_num else 0
+            if lane == "中路" and "_P" not in up:
+                tier = {5: "一塔", 4: "二塔", 3: "高地塔", 2: "门牙塔", 1: "门牙塔"}.get(idx, "防御塔")
+            else:
+                tier = {3: "一塔", 2: "二塔", 1: "高地塔"}.get(idx, "防御塔")
 
     owner_rel = None
     destroyed_by = None
@@ -948,9 +958,21 @@ def summarize_lane_structures(game_time: Any, events: list[dict[str, Any]]) -> d
         t_sec = ev.get("timeSec")
         if owner not in ("myTeam", "enemyTeam") or lane not in lanes:
             continue
-        if etype == "TurretKilled" and tier:
-            fallen[owner][lane].add(tier)
+        if etype == "TurretKilled":
+            # 召唤师峡谷同路防御塔物理上只能从外向内依次告破（一塔 -> 二塔 -> 高地塔 -> 门牙塔）：
+            # 若客户端新版地图物件名未携带旧数字后缀（tier=="防御塔"），自动按该路外层现存第一座塔顺序递进！
+            if tier in tier_order and tier not in fallen[owner][lane]:
+                fallen[owner][lane].add(tier)
+            else:
+                nxt_standing = next((t for t in tier_order if t not in fallen[owner][lane]), None)
+                if nxt_standing:
+                    fallen[owner][lane].add(nxt_standing)
+                else:
+                    fallen[owner][lane].add("门牙塔")
         elif etype == "InhibKilled" and isinstance(t_sec, (int, float)):
+            # 水晶能被破说明该路一塔/二塔/高地塔必定已全部告破
+            for t in tier_order:
+                fallen[owner][lane].add(t)
             inhib_down_at[(owner, lane)] = float(t_sec)
         elif etype == "InhibRespawned":
             inhib_down_at.pop((owner, lane), None)
@@ -966,6 +988,17 @@ def summarize_lane_structures(game_time: Any, events: list[dict[str, Any]]) -> d
                 inhib_broken = (owner, ln) in inhib_down_at and (now - inhib_down_at[(owner, ln)] < INHIB_RESPAWN_SEC)
                 out[ln] = "门牙塔(水晶已破)" if inhib_broken else "水晶"
         return out
+
+    destroyed_enemy = {
+        ln: [t for t in ("一塔", "二塔", "高地塔", "门牙塔") if t in fallen["enemyTeam"][ln]]
+        for ln in lanes
+        if fallen["enemyTeam"][ln]
+    }
+    destroyed_my = {
+        ln: [t for t in ("一塔", "二塔", "高地塔", "门牙塔") if t in fallen["myTeam"][ln]]
+        for ln in lanes
+        if fallen["myTeam"][ln]
+    }
 
     down_inhibs: list[dict[str, Any]] = []
     for (owner, ln), killed_at in sorted(inhib_down_at.items()):
@@ -984,6 +1017,8 @@ def summarize_lane_structures(game_time: Any, events: list[dict[str, Any]]) -> d
     return {
         "enemyFrontline": enemy_front,
         "myFrontline": _frontline("myTeam"),
+        "destroyedEnemyTurrets": destroyed_enemy,
+        "destroyedMyTurrets": destroyed_my,
         "enemyOuterTurretsStanding": open_outer_lanes,
         "downInhibitors": down_inhibs,
     }
@@ -1961,9 +1996,31 @@ def get_last_game_report() -> dict[str, Any]:
         "enemyTeam": [player_row(p) for p in foes],
     }
 
+    my_total_gold = sum(int(((p.get("stats") or {}).get("goldEarned")) or 0) for p in mates)
+    foe_total_gold = sum(int(((p.get("stats") or {}).get("goldEarned")) or 0) for p in foes)
+    top_foe_p = max(foes, key=lambda p: int(((p.get("stats") or {}).get("goldEarned")) or 0)) if foes else None
+    most_fed_enemy_str = None
+    if top_foe_p:
+        tfs = top_foe_p.get("stats") or {}
+        tf_pos = POSITION_ZH.get(pos_by_pid.get(int(top_foe_p.get("participantId") or 0)) or _position_of(top_foe_p), "未知")
+        tf_gold = int(tfs.get("goldEarned") or 0)
+        same_ally = next(
+            (mp for mp in mates if POSITION_ZH.get(pos_by_pid.get(int(mp.get("participantId") or 0)) or _position_of(mp), "") == tf_pos),
+            mine,
+        )
+        ally_gold = int(((same_ally.get("stats") or {}).get("goldEarned")) or 0)
+        most_fed_enemy_str = (
+            f"{_champ_zh(top_foe_p.get('championId'))}({tf_pos},"
+            f"{tfs.get('kills',0)}/{tfs.get('deaths',0)}/{tfs.get('assists',0)},"
+            f"伤{tfs.get('totalDamageDealtToChampions',0)},总金{tf_gold},领先我方同位{tf_gold - ally_gold:+d}金)"
+        )
+
     # 时间线：资源归属、经济差、阵亡时间
     ok, tl, _ = lcu_get(f"/lol-match-history/v1/game-timelines/{game_id}")
     frames = (tl or {}).get("frames") or [] if ok else []
+    gd: dict[str, Any] = {"teamFinal": my_total_gold - foe_total_gold}
+    if most_fed_enemy_str:
+        report["mostFedEnemy"] = most_fed_enemy_str
     if frames:
         def gold_at(minute: int, ids: list[int]) -> int | None:
             if len(frames) <= minute:
@@ -1981,7 +2038,6 @@ def get_last_game_report() -> dict[str, Any]:
             ),
             None,
         )
-        gd: dict[str, Any] = {}
         for m in (10, 15, 20):
             a, b = gold_at(m, mate_ids), gold_at(m, foe_ids)
             if a is not None and b is not None:
@@ -1990,9 +2046,14 @@ def get_last_game_report() -> dict[str, Any]:
                 x, y = gold_at(m, [pid]), gold_at(m, [opp])
                 if x is not None and y is not None:
                     gd[f"meVsLaneOpponent@{m}min"] = x - y
-        report["goldDiff"] = gd
         if opp:
+            opp_gold = int(((parts[opp].get("stats") or {}).get("goldEarned")) or 0)
+            my_gold = int(s.get("goldEarned") or 0)
+            gd["meVsLaneOpponentFinal"] = my_gold - opp_gold
             report["laneOpponent"] = _champ_zh(parts[opp].get("championId"))
+    report["goldDiff"] = gd
+
+    if frames:
 
         events = [e for f in frames for e in (f.get("events") or [])]
         objectives: dict[str, dict[str, int]] = {}

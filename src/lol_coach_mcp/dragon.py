@@ -202,15 +202,16 @@ def champion_profile(champ_id) -> dict | None:
     for c in (_CHAMPS or {}).values():
         if int(c.get("key", 0)) == cid:
             info = c.get("info") or {}
+            tags = c.get("tags") or []
             atk = int(info.get("attack") or 0)
             mag = int(info.get("magic") or 0)
-            if atk - mag >= 3:
-                dmg = "AD"
-            elif mag - atk >= 3:
+            if mag - atk >= 2 or ("Mage" in tags and mag >= atk):
                 dmg = "AP"
+            elif atk - mag >= 2 or ("Marksman" in tags and atk >= mag):
+                dmg = "AD"
             else:
-                dmg = "MIX"
-            return {"name": c.get("name"), "title": c.get("title"), "damageType": dmg, "tags": c.get("tags") or []}
+                dmg = "AP" if mag > atk else ("AD" if atk > mag else "MIX")
+            return {"name": c.get("name"), "title": c.get("title"), "damageType": dmg, "tags": tags}
     return None
 
 
