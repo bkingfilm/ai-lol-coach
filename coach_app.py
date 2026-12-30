@@ -244,11 +244,16 @@ class App:
         # ── 卡片 1：连接
         conn = self._card(page, "连接", "选一家 AI，填好凭据")
         self._row_label(conn, 0, "AI 供应商")
-        provider_display = {"openai": "OpenAI（ChatGPT 语音，需代理）", "qwen": "千问（国内直连，能查数据）",
-                            "doubao": "豆包（国内直连）"}
+        provider_display = {
+            "qwen": "千问（国内直连 · 推荐，能查装备与战绩）",
+            "openai": "OpenAI（ChatGPT 语音 · 需代理，全功能）",
+            "doubao": "豆包（国内直连 · 备用，开黑语感好）",
+        }
         self._provider_map = {v: k for k, v in provider_display.items()}
+        saved_prov = self.config.get("provider", "qwen")
         self.provider_var = tk.StringVar(
-            value=provider_display.get(self.config.get("provider", "openai")))
+            value=provider_display.get(saved_prov, provider_display["qwen"])
+        )
         provider_combo = ttk.Combobox(conn, textvariable=self.provider_var,
                                       values=list(provider_display.values()), state="readonly")
         provider_combo.grid(row=0, column=1, columnspan=2, sticky="we", pady=5)
@@ -508,7 +513,7 @@ class App:
     # ---------- 供应商 ----------
 
     def _current_provider(self) -> str:
-        return self._provider_map.get(self.provider_var.get(), "openai")
+        return self._provider_map.get(self.provider_var.get(), "qwen")
 
     def _voice_pairs(self) -> list:
         p = self._current_provider()

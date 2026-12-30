@@ -101,7 +101,7 @@ def normalize_coach_mode(mode: object, proactive_fallback: object = True) -> str
 
 
 DEFAULT_CONFIG = {
-    "provider": "openai",  # openai / qwen / doubao
+    "provider": "qwen",  # qwen(国内默认推荐) / openai / doubao(国内备用)
     "voice": "coral",
     "qwen_voice": "Tina",
     "qwen_api_key": "",
@@ -192,7 +192,7 @@ def _build_base_rules(*, voice: str = "", has_tools: bool = True) -> str:
    - 仅有阵容无 live 时属加载过渡，不编KDA/经济，需实时战况让玩家口述一句话。
 3. myTeam是我方，enemyTeam是敌方。选人看 champSelect(myTurn/vs/warnings/myRunes)，结合本赛季分路任务检查惩戒、伤害结构与符文。
 4. 严禁心算加减或时间：直接念快照算好的 time、timers、goldDiff。
-5. 赛后复盘(含 lastGame)：只用报告真实数字，先点输赢主因，再给下一把一条具体改动。
+5. 赛后复盘(含 lastGame)：若 result 为「重开」或 afkEarlySurrender 为真，属有人挂机少人重开/提前投降，仅当玩家主动问起时一句话带过「刚才那局少人重开了，直接排下一把就行」，严禁硬套比分、经济差、小龙先锋或阵亡数据；正常完赛局只用报告真实数字，先点输赢主因，再给下一把一条具体改动。
 {tool_rule}
 """
 
@@ -545,9 +545,19 @@ def compact_state_for_llm(state: dict | None, *, slim_proactive: bool = False) -
             out_ln["patch"] = state["activePatchChanges"]
         return json.dumps(out_ln, ensure_ascii=False, separators=(",", ":"))
 
-    # 4) 赛后复盘报告（压缩 10 人流水表与拆解子字典，保留全部核心复盘指标）
+    # 4) 赛后复盘报告（重开局直接剔除空洞龙塔/0:0流水账；正常局压缩 10 人流水表与拆解子字典）
     lg = state.get("lastGame")
     if isinstance(lg, dict):
+        if lg.get("isRemake") or lg.get("result") in ("重开", "remake"):
+            out_remake = {
+                "result": "重开",
+                "reason": lg.get("remakeReason") or "开局少人重开",
+                "duration": lg.get("durationText"),
+                "endedAgoMin": lg.get("endedMinutesAgo"),
+                "myChampion": (lg.get("me") or {}).get("champion"),
+                "note": "开局有人挂机少人提前重开，属无效局，无需复盘战绩数据",
+            }
+            return json.dumps({"lastGame": out_remake}, ensure_ascii=False, separators=(",", ":"))
         me = dict(lg.get("me") or {})
         me.pop("damageBreakdown", None)
         me.pop("damageTakenBreakdown", None)
@@ -565,6 +575,9 @@ def compact_state_for_llm(state: dict | None, *, slim_proactive: bool = False) -
             "myTeam": [f"{p.get('position')}:{p.get('champion')}({p.get('kda')},伤{p.get('damageToChampions')},金{p.get('gold')},装:{','.join(p.get('items') or [])})" for p in (lg.get("myTeam") or [])],
             "enemyTeam": [f"{p.get('position')}:{p.get('champion')}({p.get('kda')},伤{p.get('damageToChampions')},金{p.get('gold')},装:{','.join(p.get('items') or [])})" for p in (lg.get("enemyTeam") or [])],
         }
+        if lg.get("afkEarlySurrender"):
+            out_lg["afkEarlySurrender"] = True
+            out_lg["reason"] = lg.get("remakeReason") or "中途挂机少人提前投降"
         return json.dumps({"lastGame": out_lg}, ensure_ascii=False, separators=(",", ":"))
 
     # 5) 大厅/未开游戏空闲态：极简 12 字占位，不灌无意义元数据
@@ -950,6 +963,7 @@ class ProactiveTracker:
         self._activity_sig: tuple | None = None
         self._last_activity_change_at = 0.0
         self._compass_waiting_change = False
+        self._last_live_mode: str = ""
 
     def set_mode(self, mode: str) -> None:
         self.mode = normalize_coach_mode(mode)
@@ -1008,6 +1022,7 @@ class ProactiveTracker:
             self.was_in_game = True
             self.miss_count = 0
             self._reset_match_state()
+            self._last_live_mode = str((live or {}).get("gameMode") or "")
             if active_mode != "passive":
                 if live:
                     lp = live.get("localPlayer") or {}
@@ -1034,15 +1049,22 @@ class ProactiveTracker:
                     ))
         elif in_game:
             self.miss_count = 0
+            if live and live.get("gameMode"):
+                self._last_live_mode = str(live.get("gameMode") or "")
         elif self.was_in_game:
             self.miss_count += 1
             if self.miss_count >= 2:
                 self.was_in_game = False
                 self.miss_count = 0
+                exited_practice = self._last_live_mode.upper() == "PRACTICETOOL"
+                self._last_live_mode = ""
                 self._reset_match_state()
                 if active_mode == "passive":
                     self.review_pending = False
                     log("对局已结束，教练记忆已重置（当前为被动档，跳过自动复盘）。")
+                elif exited_practice:
+                    self.review_pending = False
+                    log("对局已结束，教练记忆已重置（训练模式无需赛后复盘）。")
                 else:
                     self.review_pending = True
                     self.review_tries = 0
@@ -1054,7 +1076,7 @@ class ProactiveTracker:
         if active_mode == "passive":
             return {"reset_ws": False, "prompt": None, "state": None}
 
-        # 2) 赛后自动复盘（仅均衡档 / 主动档开启；控制客户端轮询间隔约 12 秒，最多尝试 12 次覆盖 ~2.5 分钟）
+        # 2) 赛后自动复盘（仅均衡档 / 主动档开启；重开局、挂机少人提前投降局、训练模式静默跳过，绝不强行尬聊 0:0 龙塔数据）
         if self.review_pending and not in_game and can_speak and now >= self._next_review_check_at:
             self.review_tries += 1
             self._next_review_check_at = now + 12.0
@@ -1071,6 +1093,20 @@ class ProactiveTracker:
             if fresh:
                 self.review_pending = False
                 self.last_reviewed_game = lg.get("gameId")
+                is_remake = bool(lg.get("isRemake")) or lg.get("result") in ("重开", "remake")
+                is_afk_surr = bool(lg.get("afkEarlySurrender"))
+                is_practice = str(lg.get("mode") or "").upper() == "PRACTICETOOL"
+                dur_txt = f" [{lg['durationText']}]" if lg.get("durationText") else ""
+                if is_remake:
+                    reason = lg.get("remakeReason") or "少人重开"
+                    log(f"（上一局为{reason}{dur_txt}，无需复盘，直接下一把）")
+                    return {"reset_ws": False, "prompt": None, "state": None}
+                if is_afk_surr:
+                    log(f"（上一局为挂机少人提前投降{dur_txt}，无需复盘，直接下一把）")
+                    return {"reset_ws": False, "prompt": None, "state": None}
+                if is_practice:
+                    log("（训练模式已结束，跳过自动复盘）")
+                    return {"reset_ws": False, "prompt": None, "state": None}
                 self.last_speak = now
                 return {
                     "reset_ws": False,
