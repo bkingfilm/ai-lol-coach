@@ -102,7 +102,11 @@ class QwenCoach(VoiceCoach):
     def _build_state_block(self, state: dict | None, *, slim_proactive: bool = False) -> str:
         compact_body = vc.compact_state_for_llm(state, slim_proactive=slim_proactive)
         stamp = vc.format_state_stamp(state)
-        note = "仅供主动提醒" if slim_proactive else "背景参考，玩家语音提问时必须第一句正面回答玩家的问题，严禁答非所问"
+        note = (
+            "仅供场边主动提醒｜死命令：绝对不准说『好的/明白/收到/嗯』，首字直奔结论"
+            if slim_proactive
+            else "背景参考，第一句直接回答玩家语音问题｜死命令：绝对不准说『好的/明白/收到/嗯』"
+        )
         return f"[战局参考快照({note})｜{datetime.now().strftime('%H:%M:%S')}｜{stamp}]\n{compact_body}"
 
     async def _inject_fresh_state(self, state: dict | None = None, *, slim_proactive: bool = False) -> None:
@@ -121,6 +125,7 @@ class QwenCoach(VoiceCoach):
 
     async def _speak_proactively(self, prompt: str, state: dict | None = None, *, slim: bool = True) -> None:
         """千问单次 session.update 合并注入快照与主动提醒，等 response.done 后再静默还原干净底座（省掉 2/3 重复更新流量）。"""
+        vc.append_runtime_log(f"[主动触发] {prompt}")
         try:
             if state is None:
                 state = await asyncio.to_thread(self._fetch_context)
@@ -129,7 +134,7 @@ class QwenCoach(VoiceCoach):
             pass
         proactive_inst = (
             self._full_instructions()
-            + f"\n\n[系统主动提醒，非玩家提问，现在不调工具直接开口用两句话以内说] {prompt}"
+            + f"\n\n[场边教练主动插话｜玩家并未说话，首字绝对禁止说『好的/明白/收到/嗯』，不调工具直接用两句话以内说结论] {prompt}"
         )
         self._last_sent_instructions = proactive_inst
         self._proactive_dirty = True

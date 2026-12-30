@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import json
+import re
 import time
 import uuid
 
@@ -28,6 +29,7 @@ from voice_coach import (
     ProactiveTracker,
     SmartMicStream,
     _chunk_peak_and_mean,
+    append_runtime_log,
     build_instructions,
     compact_state_for_llm,
     fetch_best_context,
@@ -158,6 +160,7 @@ class DoubaoCoach:
         self._hooks: list = []
         self._pending_task: asyncio.Task | None = None
         self._pending_at = 0.0
+        self._drop_current_tts_sentence = False
         self._tracker = ProactiveTracker(mode=self.coach_mode)
 
     def set_coach_mode(self, mode: str) -> None:
@@ -330,6 +333,7 @@ class DoubaoCoach:
         await self._send(json_frame(502, {"external_rag": rag}, self.session_id))  # ChatRAGText
 
     async def _speak_proactively(self, prompt: str, state: dict | None = None, *, slim: bool = True) -> None:
+        append_runtime_log(f"[主动触发] {prompt}")
         if state:
             stamp = format_state_stamp(state)
             rag = json.dumps(
@@ -341,7 +345,7 @@ class DoubaoCoach:
             )
             await self._send(json_frame(502, {"external_rag": rag}, self.session_id))
         await self._send(
-            json_frame(501, {"content": f"[系统主动提醒，非玩家提问] {prompt}"},
+            json_frame(501, {"content": f"[场边教练主动插话｜玩家并未说话，首字绝对禁止说『好的/明白/收到/嗯』，直接说结论] {prompt}"},
                        self.session_id)
         )
 
@@ -407,7 +411,7 @@ class DoubaoCoach:
                 self.log(f"[错误 {msg.get('code')}] {payload}")
                 continue
             if event == 352 and isinstance(payload, (bytes, bytearray)):  # TTSResponse
-                if self.player:
+                if self.player and not self._drop_current_tts_sentence:
                     self.player.feed(bytes(payload))
             elif event == 150:  # SessionStarted
                 self.log("✔ 已连接豆包，按住热键说话，松开等回答。")
@@ -425,10 +429,17 @@ class DoubaoCoach:
             elif event == 350 and isinstance(payload, dict):  # TTSSentenceStart
                 self.responding = True
                 self._responding_since = time.monotonic()
-                text = payload.get("text", "")
-                if text:
-                    self.log(f"教练: {text}")
+                raw_text = str(payload.get("text") or "").strip()
+                # 若豆包首句单独蹦出『好的。/好的！』短废话句，直接物理掐掉该句音频不播放！
+                if re.fullmatch(r"(?:好的|好嘞|明白|收到|没问题|了解|嗯)[，,。！!、\s]*", raw_text):
+                    self._drop_current_tts_sentence = True
+                    continue
+                self._drop_current_tts_sentence = False
+                clean_text = re.sub(r"^(?:好的|好嘞|明白|收到|没问题|了解|嗯)[，,。！!、\s]*", "", raw_text).strip()
+                if clean_text:
+                    self.log(f"教练: {clean_text}")
             elif event == 359:  # TTSEnded
+                self._drop_current_tts_sentence = False
                 self.responding = False
             elif event in (153, 51, 599) and isinstance(payload, dict):
                 self.log(f"[错误] {payload.get('error') or payload.get('message') or payload}")

@@ -289,6 +289,58 @@ def test_champ_select_and_match_matching() -> None:
     norm = server.normalize_match(fake_game, picked)
     assert norm["championId"] == 103 and norm["result"] == "win"
 
+    # 验证敌方挂机重开局（LCU 底层常把未重开方 stats.win 置为 True，必须优先按重开判定而非胜利）
+    remake_enemy_raw = {
+        "gameId": 11621267790,
+        "queueId": 420,
+        "gameMode": "CLASSIC",
+        "gameDuration": 75,
+        "gameCreation": 1798600000000,
+        "participantIdentities": [
+            {"participantId": 1, "player": {"puuid": "enemy-puuid", "summonerId": 101}},
+            {"participantId": 6, "player": {"puuid": "my-real-puuid", "summonerId": 777}},
+        ],
+        "participants": [
+            {
+                "participantId": 1,
+                "teamId": 100,
+                "championId": 41,
+                "stats": {"win": False, "gameEndedInEarlySurrender": True, "teamEarlySurrendered": True},
+            },
+            {
+                "participantId": 6,
+                "teamId": 200,
+                "championId": 64,
+                "stats": {"win": True, "gameEndedInEarlySurrender": True, "teamEarlySurrendered": False},
+            },
+        ],
+    }
+    picked_rmk = server._find_match_participant(remake_enemy_raw, "my-real-puuid", 777)
+    norm_rmk = server.normalize_match(remake_enemy_raw, picked_rmk)
+    assert norm_rmk["result"] == "remake", norm_rmk
+
+    orig_lcu_get = server.lcu_get
+    try:
+        def _fake_remake_lcu(path: str):
+            if path == "/lol-gameflow/v1/gameflow-phase":
+                return True, "EndOfGame", None
+            if path == "/lol-summoner/v1/current-summoner":
+                return True, {"puuid": "my-real-puuid", "summonerId": 777}, None
+            if "/matches" in path:
+                return True, {"games": {"games": [{"gameId": 11621267790, "gameMode": "CLASSIC"}]}}, None
+            if path == "/lol-match-history/v1/games/11621267790":
+                return True, remake_enemy_raw, None
+            if "/game-timelines/" in path:
+                return True, {"frames": []}, None
+            return False, None, "not_mocked"
+
+        server.lcu_get = _fake_remake_lcu
+        rep_enemy_rmk = server.get_last_game_report()["lastGame"]
+        assert rep_enemy_rmk["result"] == "重开" and rep_enemy_rmk["isRemake"] is True, rep_enemy_rmk
+        assert rep_enemy_rmk["remakeReason"] == "敌方少人重开", rep_enemy_rmk
+    finally:
+        server.lcu_get = orig_lcu_get
+
 
 def test_three_tier_proactive_modes_and_engines() -> None:
     import voice_coach as vc
@@ -429,6 +481,42 @@ def test_three_tier_proactive_modes_and_engines() -> None:
         b_rev = await t_bal.poll(can_speak=True, log=lambda m: None)
         assert b_rev["prompt"] and "赛后复盘" in b_rev["prompt"] and t_bal.review_pending is False
 
+        # 重开局退局测试：严禁开口念 0:0 / 小龙先锋 / 经济差复盘，必须静默跳过并记入已处理 gameId
+        t_rmk = vc.ProactiveTracker(mode="balanced")
+        vc.call_tool = lambda name, args=None: base_live_state
+        await t_rmk.poll(can_speak=True, log=lambda m: None)
+        vc.call_tool = lambda name, args=None: {"phase": "post_game", "liveGame": None}
+        await t_rmk.poll(can_speak=True, log=lambda m: None)
+        await t_rmk.poll(can_speak=True, log=lambda m: None)
+        assert t_rmk.review_pending is True
+        rmk_logs: list[str] = []
+        remake_report = {
+            "phase": "post_game",
+            "lastGame": {
+                "gameId": 11621267790,
+                "endedAt": "11:09",
+                "endedMinutesAgo": 1,
+                "durationText": "01:15",
+                "result": "重开",
+                "isRemake": True,
+                "remakeReason": "我方少人重开",
+                "teamScore": "0:0",
+                "me": {"champion": "流光镜影"},
+                "objectives": {},
+                "goldDiff": {},
+            },
+        }
+        vc.call_tool = lambda name, args=None: remake_report if name == "get_last_game_report" else {"phase": "post_game", "liveGame": None}
+        rmk_res = await t_rmk.poll(can_speak=True, log=rmk_logs.append)
+        assert rmk_res["prompt"] is None, f"重开局严禁开口自动复盘: {rmk_res}"
+        assert t_rmk.review_pending is False and t_rmk.last_reviewed_game == 11621267790
+        assert any("我方少人重开" in line and "无需复盘" in line for line in rmk_logs), rmk_logs
+
+        # 重开局快照压缩测试：玩家主动按键时也不灌入 0:0 比分与空龙塔字段
+        rmk_compact = json.loads(vc.compact_state_for_llm(remake_report))
+        assert rmk_compact["lastGame"]["result"] == "重开"
+        assert "objectives" not in rmk_compact["lastGame"] and "goldDiff" not in rmk_compact["lastGame"], rmk_compact
+
         # --- C. 主动档（active）：灰屏买装与路线 → 破一塔转线指令 → 防恋战撤退 → 空窗期主动罗盘 ---
         t_act = vc.ProactiveTracker(mode="active")
         s0 = json.loads(json.dumps(base_live_state))
@@ -538,9 +626,113 @@ def test_three_tier_proactive_modes_and_engines() -> None:
     assert not sec_errors, f"检测到敏感信息风险: {sec_errors}"
 
 
+def test_combat_lock_build_plan_roles_and_log_persistence() -> None:
+    import tempfile
+    from pathlib import Path
+    import voice_coach as vc
+
+    # A. 禁说「好的」与禁提已删「秒表」写入三家共用底座指令
+    inst = vc.build_instructions("复杂", voice="coral", has_tools=True)
+    assert "严禁出现“好的”二字" in inst and "秒表/完美时机" in inst, inst
+    assert "严禁说『给XX路施压』" in inst, inst
+
+    # B. 本地对话日志落盘与密钥自动脱敏
+    with tempfile.TemporaryDirectory() as tmpd:
+        fake_tok = "sk-" + ("dummy" * 4)
+        lp = vc.append_runtime_log(f"你: 你怎么看出来他有点肥？ {fake_tok}", log_dir=Path(tmpd))
+        assert lp is not None and lp.exists()
+        txt = lp.read_text(encoding="utf-8")
+        assert "你怎么看出来他有点肥" in txt and fake_tok not in txt and "***REDACTED***" in txt, txt
+
+    # C. 赛后 5 人位置消歧：无惩戒游走上单潘森不得占打野位，带工资装的芮尔/牛头必须识别为辅助
+    enemy_parts = [
+        {"participantId": 6, "spell1Id": 4, "spell2Id": 14, "timeline": {"lane": "JUNGLE", "role": "NONE"}, "stats": {"totalMinionsKilled": 124}},
+        {"participantId": 7, "spell1Id": 4, "spell2Id": 11, "timeline": {"lane": "JUNGLE", "role": "NONE"}, "stats": {"neutralMinionsKilled": 147}},
+        {"participantId": 8, "spell1Id": 4, "spell2Id": 14, "timeline": {"lane": "MIDDLE", "role": "SOLO"}, "stats": {"totalMinionsKilled": 225}},
+        {"participantId": 9, "spell1Id": 4, "spell2Id": 7, "timeline": {"lane": "BOTTOM", "role": "DUO_CARRY"}, "stats": {"totalMinionsKilled": 152}},
+        {"participantId": 10, "spell1Id": 4, "spell2Id": 3, "timeline": {"lane": "BOTTOM", "role": "DUO_SUPPORT"}, "stats": {"item0": 3877, "totalMinionsKilled": 23}},
+    ]
+    resolved = server._resolve_match_team_positions(enemy_parts)
+    assert resolved == {6: "TOP", 7: "JUNGLE", 8: "MIDDLE", 9: "BOTTOM", 10: "UTILITY"}, resolved
+
+    # D. 背包散件连贯合成锁定：诺手包里已有 钢铁印章(3133/1100g)+十字镐(1037)+考尔菲德的战锤(3133/1050g) 时必须死锁合成死亡之舞
+    recipes = dragon.item_recipe_map()
+    name_to_id = {v["name"]: k for k, v in recipes.items()}
+    bag = [
+        {"itemId": name_to_id["挺进破坏者"], "name": "挺进破坏者", "slot": 0},
+        {"itemId": name_to_id["水银之靴"], "name": "水银之靴", "slot": 1},
+        {"itemId": name_to_id["钢铁印章"], "name": "钢铁印章", "slot": 2},
+        {"itemId": name_to_id["十字镐"], "name": "十字镐", "slot": 3},
+        {"itemId": name_to_id["考尔菲德的战锤"], "name": "考尔菲德的战锤", "slot": 4},
+    ]
+    plan = meta_sync.plan_coherent_build(
+        "诺克萨斯之手",
+        "打野",
+        bag,
+        [{"championName": "沙漠玫瑰", "itemsGold": 14000}, {"championName": "离群之刺", "itemsGold": 11000}],
+    )
+    assert "锁定在合:死亡之舞" in plan and "严禁改口" in plan, plan
+
+    # E. 大逆风(-6400金)打野诺手：非龙魂小龙刷前绝不叫他去小龙坑埋伏或推兵线，必须建议放龙换发育
+    tips_def = server.build_tactical_guidance(
+        game_time_sec=1100,
+        local_player={"positionZh": "打野", "level": 13, "isDead": False, "economy": {"currentGold": 800}, "health": {"pct": 85}},
+        my_players=[],
+        enemy_players=[{"championName": "离群之刺", "isDead": False, "positionZh": "中单"}],
+        alive_count={"myTeam": 5, "enemyTeam": 4},
+        objective_timers_list=[{"name": "小龙", "spawnsInSec": 50, "spawnsInText": "00:50"}],
+        lane_structures={"enemyOuterTurretsStanding": ["下路"]},
+        economy_summary={"teamItemsGoldDiff": -6400, "mostFedEnemy": {"championName": "离群之刺", "level": 16, "itemsGold": 12000}},
+        objectives_summary={"enemyDragons": 1, "myDragons": 1, "dragonSoulClaimed": False},
+    )
+    joined_tips = " ".join(tips_def)
+    assert "放龙" in joined_tips or "放掉" in joined_tips, tips_def
+    assert "推完眼前兵线" not in joined_tips, tips_def
+
+    # F. 正在打架掉血时（in_combat），严禁触发残血/巨款催回城！脱战稳定后才允许提醒
+    orig_call = vc.call_tool
+    try:
+        async def _check_combat_lock() -> None:
+            tr = vc.ProactiveTracker(mode="active")
+            f1 = {
+                "phase": "in_game",
+                "liveGame": {
+                    "gameMode": "CLASSIC",
+                    "gameTimeSec": 600,
+                    "gameTimeText": "10:00",
+                    "aliveCount": {"myTeam": 5, "enemyTeam": 5},
+                    "economySummary": {"teamItemsGoldDiff": 0, "mostFedEnemy": {"championName": "盲僧", "level": 8, "itemsGold": 3200}},
+                    "objectivesSummary": {"enemyDragons": 0, "myDragons": 0},
+                    "laneStructures": {"enemyFrontline": {"上路": "一塔", "中路": "一塔", "下路": "一塔"}, "enemyOuterTurretsStanding": ["中路"], "downInhibitors": []},
+                    "objectiveTimers": [],
+                    "localPlayer": {"championName": "诺克萨斯之手", "positionZh": "打野", "level": 8, "isDead": False, "health": {"pct": 75}, "economy": {"currentGold": 2500, "itemsGold": 3100}, "score": {"kills": 2, "deaths": 1, "assists": 1, "creepScore": 70}},
+                    "teams": [{"relation": "enemyTeam", "players": [{"championName": "盲僧", "isDead": False}]}],
+                    "recentEvents": [],
+                },
+            }
+            vc.call_tool = lambda name, args=None: f1
+            await tr.poll(can_speak=True, log=lambda m: None)  # 开局问候
+            tr.last_speak = -200.0
+            # 帧2：正在激烈打架，血量从 75% 暴跌到 20%，且刚发生击杀事件 → 必须挂起交战锁，严禁催回城！
+            f2 = json.loads(json.dumps(f1))
+            f2["liveGame"]["gameTimeSec"] = 604
+            f2["liveGame"]["localPlayer"]["health"]["pct"] = 20
+            f2["liveGame"]["recentEvents"] = [{"type": "ChampionKill", "timeSec": 602}]
+            vc.call_tool = lambda name, args=None: f2
+            r_fight1 = await tr.poll(can_speak=True, log=lambda m: None)
+            f2["liveGame"]["gameTimeSec"] = 608
+            r_fight2 = await tr.poll(can_speak=True, log=lambda m: None)
+            assert r_fight1["prompt"] is None and r_fight2["prompt"] is None, f"打架中途严禁瞎叫回城: {r_fight1} / {r_fight2}"
+
+        asyncio.run(_check_combat_lock())
+    finally:
+        vc.call_tool = orig_call
+
+
 if __name__ == "__main__":
     test_meta_sync_selective_filtering()
     test_2999_live_game_enrichment_structures_and_privacy()
     test_champ_select_and_match_matching()
     test_three_tier_proactive_modes_and_engines()
+    test_combat_lock_build_plan_roles_and_log_persistence()
     print("ALL_UPGRADE_TESTS_PASSED")

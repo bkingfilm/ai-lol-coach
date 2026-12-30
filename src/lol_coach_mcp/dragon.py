@@ -136,6 +136,38 @@ def champion_name(champ_id) -> str | None:
         return None
 
 
+def champion_id_by_name(name_or_id) -> int | None:
+    """将英雄数字 ID、中文称号（如 诺克萨斯之手）、真名（如 德莱厄斯）或英文名统一解析为数字 ID。"""
+    if name_or_id is None:
+        return None
+    try:
+        cid = int(name_or_id)
+        if cid > 0:
+            return cid
+    except (TypeError, ValueError):
+        pass
+    ensure_champs()
+    target = str(name_or_id).strip()
+    if not target:
+        return None
+    low = target.lower()
+    for eng_key, c in (_CHAMPS or {}).items():
+        if low in (
+            eng_key.lower(),
+            str(c.get("id") or "").lower(),
+            str(c.get("name") or "").lower(),
+            str(c.get("title") or "").lower(),
+        ):
+            try:
+                return int(c["key"])
+            except (TypeError, ValueError):
+                return None
+    zh = resolve_champion_zh(target)
+    if zh and zh != target:
+        return champion_id_by_name(zh)
+    return None
+
+
 def resolve_champion_zh(name_or_id, raw_name: str | None = None) -> str | None:
     """把数字 ID、英文内部名（含 game_character_displayname_Xxx）或别称统一解析为中文英雄名。"""
     if name_or_id is not None:
@@ -221,10 +253,56 @@ import time as _time
 
 _CLIENT_ITEMS: list | None = None
 _CLIENT_ITEM_PRICES: dict[int, int] | None = None
+_ITEM_RECIPES: dict[int, dict] | None = None
 _CLIENT_CHAMPS: dict | None = None   # 中文名/称号 -> id
 _CLIENT_PATCH: str | None = None
 _CLIENT_PATCH_AT: float = 0.0
 _CLIENT_ITEMS_PATCH: str | None = None
+
+
+def item_recipe_map() -> dict[int, dict]:
+    """返回全商店装备合成树 {itemId: {name, price, from:[int], to:[int], isBoots:bool, statsText:str}}，
+    供出装规划器精准识别玩家包里散件正在合成哪件核心大件。"""
+    global _ITEM_RECIPES
+    if _ITEM_RECIPES:
+        return _ITEM_RECIPES
+    recipes: dict[int, dict] = {}
+    raw_client = _lcu("/lol-game-data/assets/v1/items.json")
+    if isinstance(raw_client, list) and raw_client:
+        for it in raw_client:
+            iid = it.get("id")
+            if not isinstance(iid, int) or not (1000 <= iid < 10000):
+                continue
+            cats = [str(c) for c in (it.get("categories") or [])]
+            recipes[iid] = {
+                "name": it.get("name") or str(iid),
+                "price": int(it.get("priceTotal") or 0),
+                "from": [int(x) for x in (it.get("from") or []) if str(x).isdigit()],
+                "to": [int(x) for x in (it.get("to") or []) if str(x).isdigit()],
+                "isBoots": "Boots" in cats,
+                "inStore": bool(it.get("inStore", True)),
+                "desc": _plain(it.get("description") or ""),
+            }
+    if not recipes:
+        ensure_loaded()
+        for k, entry in (_ITEMS or {}).items():
+            if not (k.isdigit() and 1000 <= int(k) < 10000):
+                continue
+            iid = int(k)
+            gold = entry.get("gold") or {}
+            tags = [str(t) for t in (entry.get("tags") or [])]
+            recipes[iid] = {
+                "name": entry.get("name") or k,
+                "price": int(gold.get("total") or 0),
+                "from": [int(x) for x in (entry.get("from") or []) if str(x).isdigit()],
+                "to": [int(x) for x in (entry.get("into") or []) if str(x).isdigit()],
+                "isBoots": "Boots" in tags,
+                "inStore": bool(gold.get("purchasable", True)),
+                "desc": _plain(entry.get("description") or ""),
+            }
+    if recipes:
+        _ITEM_RECIPES = recipes
+    return recipes
 
 
 def _lcu(path: str):
@@ -318,6 +396,10 @@ def shop_items(names: list | None = None, query: str | None = None) -> dict:
         for it in items:
             nm = it.get("name") or ""
             if not nm or nm in seen_names:
+                continue
+            cats = it.get("categories") or []
+            min_price = 900 if (kw or "Boots" in cats) else 2100
+            if (it.get("priceTotal") or 0) < min_price:
                 continue
             full_plain = _plain(it.get("description") or "")
             if kw and kw not in nm.lower() and kw not in full_plain.lower():

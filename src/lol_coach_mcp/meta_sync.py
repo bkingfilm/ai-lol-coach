@@ -45,7 +45,7 @@ DEFAULT_OBJECTIVE_RULES: dict[str, int] = {
 # 2026（26.x 赛季）召唤师峡谷核心底层机制（高密度精简版：零信息损失、省 45% 常驻 Token）
 SEASON_26_CORE_DIGEST = (
     "[当前赛季峡谷铁律]\n"
-    "1.已删机制(禁提):厄塔汗/阿塔汗、血玫瑰、抢占先机三级鞋任务、神话装、旧打野刀。\n"
+    "1.已删机制与旧装(严禁提及):秒表/完美时机(早已彻底删除,只有中娅沙漏与探索者的护臂,绝无秒表)、厄塔汗/阿塔汗、血玫瑰、抢占先机三级鞋任务、神话装(狂风/神圣分离者/暗行者/渴血等)、石像鬼石板甲、旧打野刀。\n"
     "2.时间轴:00:30出兵;05:00小龙(5m刷,满4龙魂后6m刷远古龙);08:00单波3巢虫(不重生,14:45退);15:00先锋(眼6sCD,19:45退);20:00男爵(6m刷,20m塔减双抗);一血+100g/一血塔+300g;基础暴击200%。\n"
     "3.五位置分路任务(本路行动双倍进度):上单20级上限+经验加速+解封TP(自带TP落地30%血盾);中单免费升3级鞋+4秒快回城;下路+300g+补兵击杀加钱+独立鞋栏(真六神装);打野宠物进化1400惩戒+野河移速;辅助真眼专栏+40g真眼。\n"
     "4.推塔视野:塔带晶化增生与三段镀层(破层触发附近英雄双抗壁垒,宜趁无人吃镀层);视野用精灵之光增幅点;14m或破塔后家园卫士直达兵线后。"
@@ -103,15 +103,20 @@ def client_to_public_patch(ver: str | None) -> str | None:
 
 
 def _http_get_text(url: str, timeout: float = 4.5) -> str:
+    """直连拉取国服官方 qq.com 静态数据（强制绕过本机海外代理，防止开启 OpenAI 代理时把腾讯域名绕挂超时）。"""
     ctx = ssl._create_unverified_context()
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({}),
+        urllib.request.HTTPSHandler(context=ctx),
+    )
     req = urllib.request.Request(
         url,
         headers={
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
-            "Referer": "https://lol.qq.com/",
+            "Referer": "https://101.qq.com/",
         },
     )
-    with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
+    with opener.open(req, timeout=timeout) as resp:
         raw = resp.read()
     try:
         return raw.decode("utf-8")
@@ -495,10 +500,11 @@ def get_player_main_champions(max_champs: int = 4) -> list[str]:
             counts[cname] = counts.get(cname, 0) + 1
     ranked = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))
     mains = [name for name, _ in ranked[:max_champs]]
-    # 仅预热玩家本人主力英雄的本机技能数据，不去拉无关的 170 个英雄
+    # 仅预热玩家本人主力英雄的本机技能数据与国服主流出装表，不去拉无关的 170 个英雄
     for cname in mains[:3]:
         try:
             dragon.champion_info(cname)
+            get_champion_build_guide(cname)
         except Exception:
             pass
     return mains
@@ -563,3 +569,347 @@ def match_patch_notes_for_state(state: dict[str, Any] | None) -> list[str]:
         return []
     cmap = (current_knowledge().get("championChanges")) or {}
     return [f"{c} -> {cmap[c]}" for c in champs if c in cmap]
+
+
+# ---------- 国服 101.qq.com 官方排位主流出装缓存 + 背包散件连贯合成规划器 ----------
+
+BUILD_CACHE_FILENAME = "champ_builds_v1.json"
+CHAMP_DETAIL_URL = "https://lol.qq.com/act/lbp/common/guides/champDetail/champDetail_{cid}.js"
+BUILD_CACHE_TTL_SEC = 24 * 3600
+_MEM_BUILDS: dict[str, Any] | None = None
+
+_POS_ZH_TO_101 = {
+    "上单": "top",
+    "打野": "jungle",
+    "中单": "mid",
+    "下路": "bottom",
+    "辅助": "support",
+}
+
+_OFFLINE_CLASS_POOLS: dict[str, dict[str, list[str]]] = {
+    "Fighter": {
+        "core": ["挺进破坏者", "斯特拉克的挑战护手", "死亡之舞"],
+        "pool": ["挺进破坏者", "幽梦之灵", "黑色切割者", "亡者的板甲", "死亡之舞", "斯特拉克的挑战护手", "自然之力", "兰顿之兆", "玛莫提乌斯之噬"],
+        "boots": ["铁板靴", "水银之靴"],
+    },
+    "Tank": {
+        "core": ["日炎圣盾", "荆棘之甲", "败魔"],
+        "pool": ["日炎圣盾", "璀璨回响", "心之钢", "荆棘之甲", "兰顿之兆", "自然之力", "败魔", "千变者贾修"],
+        "boots": ["铁板靴", "水银之靴"],
+    },
+    "Mage": {
+        "core": ["卢登的配枪", "影焰", "中娅沙漏"],
+        "pool": ["卢登的配枪", "黑色火炬", "残疫", "影焰", "中娅沙漏", "灭世者的死亡之帽", "虚空之杖", "女妖面纱"],
+        "boots": ["法师之靴", "明朗之靴"],
+    },
+    "Marksman": {
+        "core": ["无尽之刃", "卢安娜的飓风", "多米尼克领主的致意"],
+        "pool": ["海妖杀手", "收集者", "无尽之刃", "卢安娜的飓风", "疾射火炮", "多米尼克领主的致意", "凡性的提醒", "守护天使", "饮血剑"],
+        "boots": ["狂战士胫甲", "轻灵之靴"],
+    },
+    "Assassin": {
+        "core": ["幽梦之灵", "机会", "赛瑞尔达的怨恨"],
+        "pool": ["幽梦之灵", "狂妄", "机会", "夜之锋刃", "赛瑞尔达的怨恨", "死亡之舞", "玛莫提乌斯之噬", "守护天使"],
+        "boots": ["明朗之靴", "水银之靴"],
+    },
+    "Support": {
+        "core": ["钢铁烈阳之匣", "骑士之誓", "救赎"],
+        "pool": ["钢铁烈阳之匣", "骑士之誓", "基克的聚合", "救赎", "米凯尔的祝福", "月石再生器", "流水法杖"],
+        "boots": ["明朗之靴", "轻灵之靴"],
+    },
+}
+
+
+def _build_cache_path() -> Path:
+    dragon.CACHE_DIR.mkdir(exist_ok=True)
+    return dragon.CACHE_DIR / BUILD_CACHE_FILENAME
+
+
+def _load_build_cache() -> dict[str, Any]:
+    global _MEM_BUILDS
+    if _MEM_BUILDS is not None:
+        return _MEM_BUILDS
+    p = _build_cache_path()
+    if p.exists():
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                _MEM_BUILDS = data
+                return _MEM_BUILDS
+        except Exception:
+            pass
+    _MEM_BUILDS = {}
+    return _MEM_BUILDS
+
+
+def _save_build_cache() -> None:
+    if _MEM_BUILDS is None:
+        return
+    try:
+        _build_cache_path().write_text(json.dumps(_MEM_BUILDS, ensure_ascii=False, indent=2), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def get_champion_build_guide(champ_name_or_id: Any, position_zh: str | None = None) -> dict[str, Any] | None:
+    """获取指定英雄在当前国服排位的主流核心三件套、主流鞋与高登场率成装池（零 Token，按需单英雄缓存 24h）。"""
+    cid = dragon.champion_id_by_name(champ_name_or_id)
+    if not cid:
+        return None
+    cache = _load_build_cache()
+    ckey = str(cid)
+    now = time.time()
+    entry_by_lanes = cache.get(ckey)
+    if not (isinstance(entry_by_lanes, dict) and (now - float(entry_by_lanes.get("fetchedAt") or 0) < BUILD_CACHE_TTL_SEC)):
+        try:
+            raw = _http_get_text(CHAMP_DETAIL_URL.format(cid=cid), timeout=2.8)
+            idx = raw.find('{"status"')
+            end = raw.find(";/*")
+            body = raw[idx : (end if end != -1 else raw.rfind("}") + 1)]
+            payload = json.loads(body)
+            cl = ((payload.get("list") or {}).get("championLane")) or {}
+            lanes_parsed: dict[str, Any] = {}
+            for ln_key, ln_obj in cl.items():
+                if not isinstance(ln_obj, dict) or not ln_obj.get("core3itemjson"):
+                    continue
+                games = int(ln_obj.get("igamecnt") or 0)
+                if games <= 0:
+                    continue
+                c3_raw = json.loads(ln_obj["core3itemjson"]) if isinstance(ln_obj["core3itemjson"], str) else ln_obj["core3itemjson"]
+                core_paths: list[list[int]] = []
+                c3_rows = sorted(
+                    (v for v in (c3_raw or {}).values() if isinstance(v, dict) and v.get("itemid")),
+                    key=lambda r: int(r.get("igamecnt") or 0),
+                    reverse=True,
+                )
+                for r in c3_rows[:4]:
+                    seq = [int(x) for x in str(r["itemid"]).split("&") if x.isdigit()]
+                    if seq and seq not in core_paths:
+                        core_paths.append(seq)
+
+                sh_raw = json.loads(ln_obj.get("shoesjson") or "{}") if isinstance(ln_obj.get("shoesjson"), str) else (ln_obj.get("shoesjson") or {})
+                sh_rows = sorted(
+                    (v for v in sh_raw.values() if isinstance(v, dict) and str(v.get("itemid") or "").isdigit()),
+                    key=lambda r: int(r.get("igamecnt") or 0),
+                    reverse=True,
+                )
+                boots = [int(r["itemid"]) for r in sh_rows[:2]]
+
+                h3_raw = json.loads(ln_obj.get("hold3") or "[]") if isinstance(ln_obj.get("hold3"), str) else (ln_obj.get("hold3") or [])
+                full_candidates = []
+                for it_row in h3_raw if isinstance(h3_raw, list) else []:
+                    iid_s = str(it_row.get("itemid") or "")
+                    if not iid_s.isdigit():
+                        continue
+                    iid = int(iid_s)
+                    if dragon.item_price(iid) >= 2100 and int(it_row.get("showrate") or 0) >= 220:
+                        full_candidates.append((int(it_row.get("igamecnt") or 0), iid))
+                full_candidates.sort(reverse=True)
+
+                pool_ids: list[int] = []
+                for seq in core_paths[:2]:
+                    for iid in seq:
+                        if iid not in pool_ids:
+                            pool_ids.append(iid)
+                for _, iid in full_candidates[:9]:
+                    if iid not in pool_ids:
+                        pool_ids.append(iid)
+
+                lanes_parsed[ln_key] = {
+                    "games": games,
+                    "patch": ln_obj.get("gameversion"),
+                    "corePaths": core_paths[:3],
+                    "boots": boots,
+                    "popularPool": pool_ids[:10],
+                }
+            if lanes_parsed:
+                entry_by_lanes = {"fetchedAt": now, "lanes": lanes_parsed}
+                cache[ckey] = entry_by_lanes
+                _save_build_cache()
+        except Exception:
+            pass
+
+    if isinstance(entry_by_lanes, dict) and entry_by_lanes.get("lanes"):
+        lanes_map = entry_by_lanes["lanes"]
+        want_lane = _POS_ZH_TO_101.get(position_zh or "", "")
+        chosen = lanes_map.get(want_lane)
+        if not chosen or int(chosen.get("games") or 0) < 150:
+            chosen = max(lanes_map.values(), key=lambda x: int(x.get("games") or 0))
+        return chosen
+
+    prof = dragon.champion_profile(cid) or {}
+    tags = prof.get("tags") or []
+    cls_key = "Support" if position_zh == "辅助" else (tags[0] if tags and tags[0] in _OFFLINE_CLASS_POOLS else "Fighter")
+    fb = _OFFLINE_CLASS_POOLS[cls_key]
+    recipes = dragon.item_recipe_map()
+    name_to_id = {v["name"]: k for k, v in recipes.items()}
+    core_ids = [name_to_id[n] for n in fb["core"] if n in name_to_id]
+    pool_ids = [name_to_id[n] for n in fb["pool"] if n in name_to_id]
+    boot_ids = [name_to_id[n] for n in fb["boots"] if n in name_to_id]
+    return {
+        "games": 0,
+        "corePaths": [core_ids] if core_ids else [],
+        "boots": boot_ids,
+        "popularPool": pool_ids,
+        "offlineFallback": True,
+    }
+
+
+def _score_component_match(target_id: int, bag_comp_ids: list[int], recipes: dict[int, dict]) -> tuple[int, list[str], int]:
+    """计算玩家背包散件与某件目标成装的匹配金币总额：(匹配散件总价, 匹配散件中文名列表, 剩余合成差价)。"""
+    if target_id not in recipes or not bag_comp_ids:
+        return 0, [], recipes.get(target_id, {}).get("price", 0)
+    info = recipes[target_id]
+    remaining_bag = list(bag_comp_ids)
+    matched_gold = 0
+    matched_names: list[str] = []
+
+    def _consume_tree(node_id: int, depth: int = 0) -> None:
+        nonlocal matched_gold
+        if depth > 3:
+            return
+        if node_id in remaining_bag:
+            remaining_bag.remove(node_id)
+            nd = recipes.get(node_id) or {}
+            matched_gold += int(nd.get("price") or dragon.item_price(node_id) or 0)
+            matched_names.append(nd.get("name") or str(node_id))
+            return
+        for child in (recipes.get(node_id) or {}).get("from") or []:
+            _consume_tree(child, depth + 1)
+
+    for child in info.get("from") or []:
+        _consume_tree(child, 1)
+    rem_cost = max(0, int(info.get("price") or 0) - matched_gold)
+    return matched_gold, matched_names, rem_cost
+
+
+def plan_coherent_build(
+    champ_name: str | None,
+    position_zh: str | None,
+    my_items: list[dict[str, Any]],
+    enemy_players: list[dict[str, Any]] | None = None,
+) -> str:
+    """结合国服主流出装池 + 玩家背包已有成装与散件 + 敌方最肥伤害类型，输出唯一连贯、禁止反复横跳的出装路线。"""
+    if not champ_name:
+        return ""
+    guide = get_champion_build_guide(champ_name, position_zh)
+    recipes = dragon.item_recipe_map()
+    if not guide or not recipes:
+        return ""
+
+    core_paths: list[list[int]] = guide.get("corePaths") or []
+    popular_pool: list[int] = list(guide.get("popularPool") or [])
+    boot_ids: list[int] = list(guide.get("boots") or [])
+
+    owned_full_ids: list[int] = []
+    bag_comp_ids: list[int] = []
+    has_tier2_boots = False
+
+    ignore_starters = {1054, 1055, 1056, 1082, 1083, 1101, 1102, 1103, 2003, 2031, 2055, 3340, 3363, 3364}
+    for it in my_items or []:
+        if not isinstance(it, dict) or it.get("slot") == 6:
+            continue
+        iid = int(it.get("itemId") or 0)
+        if iid <= 0 or iid in ignore_starters or (3865 <= iid <= 3877):
+            continue
+        r = recipes.get(iid) or {}
+        price = int(r.get("price") or dragon.item_price(iid) or 0)
+        if r.get("isBoots"):
+            if price >= 900:
+                has_tier2_boots = True
+            continue
+        if price >= 2100 or (price >= 1600 and not r.get("to")):
+            owned_full_ids.append(iid)
+        elif 250 <= price < 2100:
+            cnt = max(1, int(it.get("count") or 1))
+            bag_comp_ids.extend([iid] * cnt)
+
+    chosen_core = core_paths[0] if core_paths else popular_pool[:3]
+    if owned_full_ids and core_paths:
+        for seq in core_paths:
+            if any(oid in seq for oid in owned_full_ids):
+                chosen_core = seq
+                break
+        else:
+            if owned_full_ids[0] in popular_pool:
+                rest = [x for x in chosen_core if x not in owned_full_ids]
+                chosen_core = [owned_full_ids[0]] + rest[:2]
+
+    in_progress_str = ""
+    locked_next_id: int | None = None
+    candidate_targets = [x for x in (chosen_core + popular_pool) if x not in owned_full_ids]
+    seen_t: list[int] = []
+    for x in candidate_targets:
+        if x not in seen_t:
+            seen_t.append(x)
+
+    if bag_comp_ids and seen_t:
+        scored = []
+        for rank_idx, tid in enumerate(seen_t):
+            mgold, mnames, rem_cost = _score_component_match(tid, bag_comp_ids, recipes)
+            if mgold >= 350:
+                in_core_bonus = 1 if tid in chosen_core else 0
+                scored.append((mgold, in_core_bonus, -rank_idx, tid, mnames, rem_cost))
+        if scored:
+            scored.sort(reverse=True)
+            _, _, _, best_tid, best_mnames, best_rem = scored[0]
+            locked_next_id = best_tid
+            tname = (recipes.get(best_tid) or {}).get("name") or dragon.item_name(best_tid) or str(best_tid)
+            in_progress_str = f"锁定在合:{tname}(包里已有{'+'.join(best_mnames)},差{best_rem}g合成,严禁改口换装备)"
+
+    counter_note = ""
+    if enemy_players:
+        sorted_foes = sorted(
+            enemy_players,
+            key=lambda p: int(((p.get("economy") or {}).get("itemsGold")) or p.get("itemsGold") or 0),
+            reverse=True,
+        )
+        top_foe = sorted_foes[0] if sorted_foes else None
+        if top_foe and int(((top_foe.get("economy") or {}).get("itemsGold")) or top_foe.get("itemsGold") or 0) >= 2400:
+            foe_name = top_foe.get("championName") or ""
+            foe_cid = dragon.champion_id_by_name(foe_name)
+            foe_prof = dragon.champion_profile(foe_cid) if foe_cid else None
+            dmg_type = (foe_prof or {}).get("damageType") or "AD"
+            want_kw = ("魔抗", "魔法") if dmg_type == "AP" else ("护甲", "暴击", "流血")
+            for pid in popular_pool:
+                if pid in owned_full_ids or pid == locked_next_id:
+                    continue
+                desc = (recipes.get(pid) or {}).get("desc") or ""
+                nm = (recipes.get(pid) or {}).get("name") or ""
+                if any(k in desc for k in want_kw) or (
+                    dmg_type == "AP" and nm in ("自然之力", "玛莫提乌斯之噬", "败魔", "女妖面纱", "振奋盔甲")
+                ) or (
+                    dmg_type != "AP" and nm in ("死亡之舞", "亡者的板甲", "兰顿之兆", "中娅沙漏", "荆棘之甲", "守护天使")
+                ):
+                    tag = "防法伤" if dmg_type == "AP" else "防物理"
+                    counter_note = f"针对{foe_name}({tag})主流备选:{nm}"
+                    break
+
+    core_names = [(recipes.get(i) or {}).get("name") or dragon.item_name(i) or str(i) for i in chosen_core]
+    remaining_core = [
+        (recipes.get(i) or {}).get("name") or dragon.item_name(i) or str(i)
+        for i in chosen_core
+        if i not in owned_full_ids and i != locked_next_id
+    ]
+    pool_extra = [
+        (recipes.get(i) or {}).get("name") or dragon.item_name(i) or str(i)
+        for i in popular_pool
+        if i not in chosen_core and i not in owned_full_ids and i != locked_next_id
+    ][:3]
+
+    parts: list[str] = []
+    if in_progress_str:
+        parts.append(in_progress_str)
+    parts.append(f"国服主流主线:{'→'.join(core_names)}")
+    if remaining_core and not in_progress_str:
+        parts.append(f"下一件目标:{remaining_core[0]}")
+    if not has_tier2_boots and boot_ids:
+        bnames = [(recipes.get(b) or {}).get("name") or dragon.item_name(b) for b in boot_ids[:2]]
+        bnames = [b for b in bnames if b]
+        if bnames:
+            parts.append(f"主流鞋:{'/'.join(bnames)}")
+    if counter_note:
+        parts.append(counter_note)
+    elif pool_extra:
+        parts.append(f"主流可选:{'/'.join(pool_extra)}")
+    return "｜".join(parts)

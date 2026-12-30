@@ -73,12 +73,14 @@ def scan_git_workspace() -> list[str]:
                     continue
                 errors.append(f"[敏感内容命中] {rel} -> {label}: {_mask(raw_hit)}")
 
-    # 额外确认本机与 dist 目录下的敏感文件均已被 git ignore 拦截
+    # 额外确认本机与 dist 目录下的敏感文件与本地对话日志目录均已被 git ignore 拦截
     must_ignore = [
         ROOT / "config.json",
         ROOT / "openai_key.txt",
+        ROOT / "logs",
         ROOT / "dist" / "config.json",
         ROOT / "dist" / "openai_key.txt",
+        ROOT / "dist" / "logs",
     ]
     for target in must_ignore:
         if target.exists():
@@ -122,7 +124,7 @@ def pack_clean_release_zip(zip_path: Path) -> tuple[str, list[str]]:
             raise RuntimeError(f"严重阻断：压缩包文件列表偏离白名单 {names}，已自动销毁！")
         for nm in names:
             low = nm.lower()
-            if any(bad in low for bad in ("config.json", "key.txt", ".env", "ddragon_cache")):
+            if any(bad in low for bad in ("config.json", "key.txt", ".env", "ddragon_cache", "logs/", ".log")):
                 zip_path.unlink(missing_ok=True)
                 raise RuntimeError(f"严重阻断：压缩包内检测到敏感文件 {nm}，已自动销毁该压缩包！")
 

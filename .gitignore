@@ -21,4 +21,6 @@ build/
 dist/
 dist_*/
 ddragon_cache/
+logs/
+**/logs/
 test-results/

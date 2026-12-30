@@ -602,7 +602,9 @@ class App:
     # ---------- 日志 ----------
 
     def log(self, message: str) -> None:
-        self.log_queue.put(str(message))
+        text = str(message)
+        vc.append_runtime_log(text)
+        self.log_queue.put(text)
 
     def _pump_logs(self) -> None:
         try:

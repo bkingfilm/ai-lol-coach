@@ -345,7 +345,22 @@ POSITION_ZH = {
     "TOP": "上单", "JUNGLE": "打野", "MIDDLE": "中单", "MID": "中单",
     "BOTTOM": "下路", "BOT": "下路", "UTILITY": "辅助", "SUPPORT": "辅助", "NONE": "未知", "": "未知",
 }
+CANONICAL_POS_MAP = {
+    "TOP": "TOP",
+    "JUNGLE": "JUNGLE",
+    "MIDDLE": "MIDDLE",
+    "MID": "MIDDLE",
+    "BOTTOM": "BOTTOM",
+    "BOT": "BOTTOM",
+    "UTILITY": "UTILITY",
+    "SUPPORT": "UTILITY",
+}
 SMITE_SPELL_ID = 11
+SUPPORT_ITEM_IDS = {3865, 3866, 3867, 3869, 3870, 3871, 3876, 3877}
+SUPPORT_ITEM_NAMES = (
+    "世界地图", "符文罗盘", "异世珍藏", "星界据守",
+    "圆梦使者", "扎兹沙克的溃口", "摩天雪橇", "血鸣",
+)
 _LCU_NAMES: dict[str, dict[int, str]] = {}
 
 
@@ -1079,6 +1094,32 @@ def find_local_player(all_players: list, active_player: dict[str, Any]) -> dict[
     return None
 
 
+def _refine_live_team_positions(players: list[dict[str, Any]]) -> None:
+    """对 2999 实时队伍位置做惩戒/工资装二次补全与去重，防止非征召或接口缺省时漏认打野和辅助。"""
+    taken_zh = {p.get("positionZh") for p in players if p.get("positionZh") in ("上单", "打野", "中单", "下路", "辅助")}
+    for p in players:
+        if p.get("positionZh") != "未知":
+            continue
+        sp = p.get("summonerSpells") or {}
+        sp_vals = (sp.get("spell1"), sp.get("spell2"))
+        has_smite = any(s and ("惩戒" in str(s) or "smite" in str(s).lower()) for s in sp_vals)
+        if has_smite and "打野" not in taken_zh:
+            p["position"] = "JUNGLE"
+            p["positionZh"] = "打野"
+            taken_zh.add("打野")
+            continue
+        has_sup_item = any(
+            int(it.get("itemId") or 0) in SUPPORT_ITEM_IDS
+            or any(sn in str(it.get("name") or "") for sn in SUPPORT_ITEM_NAMES)
+            for it in (p.get("items") or [])
+            if isinstance(it, dict)
+        )
+        if has_sup_item and "辅助" not in taken_zh:
+            p["position"] = "UTILITY"
+            p["positionZh"] = "辅助"
+            taken_zh.add("辅助")
+
+
 def normalize_live_game(raw: dict[str, Any]) -> dict[str, Any]:
     game_data = raw.get("gameData") or {}
     all_players = raw.get("allPlayers") or []
@@ -1094,6 +1135,8 @@ def normalize_live_game(raw: dict[str, Any]) -> dict[str, Any]:
     label_map, side_map = _build_live_player_lookup(all_players, my_side)
     blue = [normalize_live_player(player) for player in all_players if player.get("team") == "ORDER"]
     red = [normalize_live_player(player) for player in all_players if player.get("team") == "CHAOS"]
+    _refine_live_team_positions(blue)
+    _refine_live_team_positions(red)
     raw_events = ((raw.get("events") or {}).get("Events")) or []
     all_events = [normalize_live_event(event, label_map, side_map, my_side) for event in raw_events]
     game_time = game_data.get("gameTime")
@@ -1101,6 +1144,14 @@ def normalize_live_game(raw: dict[str, Any]) -> dict[str, Any]:
 
     local_normalized = normalize_live_player(local_player or {}, active_player)
     local_normalized["side"] = {"ORDER": "blue", "CHAOS": "red"}.get(my_side)
+    my_team_list = blue if my_side == "ORDER" else (red if my_side == "CHAOS" else [])
+    matched_me = next(
+        (p for p in my_team_list if p.get("championName") and p.get("championName") == local_normalized.get("championName")),
+        None,
+    )
+    if matched_me and local_normalized.get("positionZh") == "未知" and matched_me.get("positionZh") != "未知":
+        local_normalized["position"] = matched_me.get("position")
+        local_normalized["positionZh"] = matched_me.get("positionZh")
     return {
         "gameTimeSec": game_time,
         "gameTimeText": fmt_mmss(game_time),
@@ -1185,8 +1236,11 @@ def build_tactical_guidance(
     objective_timers_list: list[dict[str, Any]],
     lane_structures: dict[str, Any],
     economy_summary: dict[str, Any],
+    objectives_summary: dict[str, Any] | None = None,
+    recent_events: list[dict[str, Any]] | None = None,
 ) -> list[str]:
-    """在 Python 侧基于实时数字算死当下最高优先级的 1~3 条『现在该去干嘛』战术指令，杜绝大模型拍脑袋。"""
+    """在 Python 侧结合【团队经济差 + 玩家分路角色 + 敌方大爹是否存活 + 龙魂压力】算死当下行动指令，
+    彻底杜绝逆风局盲目叫玩家去小龙坑埋伏送头、或对打野/辅助喊『推完眼前兵线回城』的蠢话。"""
     try:
         gtime = float(game_time_sec or 0)
     except (TypeError, ValueError):
@@ -1196,12 +1250,45 @@ def build_tactical_guidance(
     me_dead = bool(local_player.get("isDead"))
     me_respawn = int(local_player.get("respawnTimerSec") or 0)
     cur_gold = int(((local_player.get("economy") or {}).get("currentGold")) or 0)
+    my_level = int(local_player.get("level") or 0)
     hp_pct = ((local_player.get("health") or {}).get("pct"))
     res_obj = local_player.get("resource") or {}
     mana_pct = res_obj.get("pct") if res_obj.get("type") == "MANA" else None
     my_pos = local_player.get("positionZh") or "未知"
+    is_jungler = my_pos == "打野"
+    is_support = my_pos == "辅助"
     my_alive = int(alive_count.get("myTeam") or 0)
     enemy_alive = int(alive_count.get("enemyTeam") or 0)
+
+    team_gold_diff = int((economy_summary or {}).get("teamItemsGoldDiff") or 0)
+    fed = (economy_summary or {}).get("mostFedEnemy") or {}
+    fed_name = fed.get("championName")
+    fed_level = int(fed.get("level") or 0)
+    fed_alive = bool(
+        fed_name and any((not p.get("isDead")) and p.get("championName") == fed_name for p in enemy_players)
+    )
+    enemy_dragons = int((objectives_summary or {}).get("enemyDragons") or 0)
+    soul_claimed = bool((objectives_summary or {}).get("dragonSoulClaimed"))
+
+    is_heavy_deficit = (team_gold_diff <= -3500) or (fed_level - my_level >= 3 and team_gold_diff <= -1800)
+    is_deficit = is_heavy_deficit or (team_gold_diff <= -2300) or (fed_level - my_level >= 2 and team_gold_diff <= -1200)
+
+    if is_jungler:
+        recall_prep = "刷完手头这组安全野怪立刻回城补装"
+        safe_farm_dest = "刷自家有外塔保护的半区野怪并反蹲，严禁进黑河道"
+    elif is_support:
+        recall_prep = "退到安全位置立刻回城补装买真眼"
+        safe_farm_dest = "跟紧我方主力做好野区入口防守真眼，严禁单人去河道探草"
+    else:
+        recall_prep = "清完眼前安全兵线立刻回城补装"
+        safe_farm_dest = "在己方安全塔前收线发育，没敌方主力视野绝不过河"
+
+    recent_fight = any(
+        ev.get("type") in ("ChampionKill", "DragonKill", "BaronKill", "HeraldKill")
+        and isinstance(ev.get("timeSec"), (int, float))
+        and (gtime - float(ev["timeSec"]) <= 10.0)
+        for ev in (recent_events or [])
+    )
 
     enemy_front = (lane_structures or {}).get("enemyFrontline") or {}
     open_outers = (lane_structures or {}).get("enemyOuterTurretsStanding") or []
@@ -1221,74 +1308,106 @@ def build_tactical_guidance(
         if isinstance(t.get("spawnsInSec"), (int, float)) and 25 <= t["spawnsInSec"] <= 85
     ]
 
-    # 1) 玩家灰屏期：直接给买装针对点 + 复活出门第一脚去向
+    # 1) 玩家灰屏期：锁定连贯出装路线 + 结合顺逆风给安全的出门去向
     if me_dead:
-        fed = (economy_summary or {}).get("mostFedEnemy") or {}
-        fed_tip = f"针对敌方最肥{fed.get('championName')}补装" if fed.get("championName") else "先把现金换成装备"
+        bplan = local_player.get("buildPlan") or ""
+        buy_tip = "按连贯出装计划补散件/成装" if bplan else (
+            f"针对敌方最肥{fed_name}补防装" if fed_name else "把现金换成装备"
+        )
         if upcoming_objs:
             u = upcoming_objs[0]
-            dest = f"复活后直接靠{u['name']}（{int(u['spawnsInSec'])}秒后刷）占河道视野"
-        elif active_objs:
-            dest = f"复活后观察{active_objs[0]}视野，队友在拉扯就靠拢，少人就先收边线"
-        elif open_outers:
-            dest = f"复活后优先去{open_outers[0]}处理兵线并磨一塔镀层/血量"
+            must_fight = u["name"] in ("远古巨龙", "男爵") or (u["name"] == "小龙" and enemy_dragons >= 3)
+            if is_deficit and not must_fight:
+                dest = f"我方装备落后({team_gold_diff:+d}金)且非龙魂点，复活后放掉{u['name']}，{safe_farm_dest}"
+            elif is_deficit:
+                dest = f"复活后等队友齐了隔墙做{u['name']}入口视野，严禁单人脸探河道"
+            else:
+                dest = f"复活后靠向{u['name']}（{int(u['spawnsInSec'])}秒后刷）占河道视野"
+        elif open_outers and not is_deficit:
+            if is_jungler:
+                dest = f"复活后刷向{open_outers[0]}半区野怪并找机会联动推{open_outers[0]}一塔"
+            elif is_support:
+                dest = f"复活后带真眼靠向{open_outers[0]}配合队友磨一塔"
+            else:
+                dest = f"复活后去{open_outers[0]}推线磨一塔镀层/血量"
         else:
-            dest = "复活后先收安全兵线发育，别单人进黑区"
-        tips.append(f"灰屏休整（{me_respawn}秒复活，现金{cur_gold}金）：现在商店{fed_tip}，{dest}")
+            dest = f"复活后{safe_farm_dest}"
+        tips.append(f"灰屏整备（{me_respawn}秒复活，现金{cur_gold}金）：商店{buy_tip}，{dest}")
         return tips
 
     # 2) 防恋战警报：敌方多人 10 秒内即将集体复活，玩家残血或揣着巨款
-    if len(soon_reviving_enemies) >= 2 and (
-        (isinstance(hp_pct, int) and hp_pct < 60) or cur_gold >= 1300
+    if not recent_fight and len(soon_reviving_enemies) >= 2 and (
+        (isinstance(hp_pct, int) and hp_pct < 60) or cur_gold >= 1400
     ):
         tips.append(
-            f"止损撤退：敌方{len(soon_reviving_enemies)}人将在10秒内复活且有家园卫士，切勿深追恋战，立刻后撤回城补装（当前现金{cur_gold}金）"
+            f"止损撤退：敌方{len(soon_reviving_enemies)}人将在10秒内复活且带家园卫士，切勿深追恋战，立刻后撤回城补装（现金{cur_gold}金）"
         )
 
-    # 3) 多打少 / 敌方打野阵亡：抢资源或拔外塔窗口
+    # 3) 多打少 / 敌方打野阵亡：顺风直接动资源拔塔，大逆风且敌方大爹存活时严禁盲目开坑送团灭
     if my_alive - enemy_alive >= 2 or enemy_jg_dead:
         reason = (
             f"敌方打野{enemy_jg_dead.get('championName')}阵亡({enemy_jg_dead.get('respawnTimerSec')}秒复活)"
             if enemy_jg_dead
             else f"场上人数优势({my_alive}打{enemy_alive})"
         )
-        if active_objs:
-            tips.append(f"进攻窗口：{reason}，{ ' / '.join(active_objs) }已在场，优先动资源或直接拔最近外塔")
+        if is_heavy_deficit and fed_alive and (my_alive - enemy_alive) < 2:
+            tips.append(
+                f"谨慎换资源：{reason}，但我方落后({team_gold_diff:+d}金)且敌方最肥{fed_name}存活，只收安全野区与外线，未见{fed_name}前别硬打坑内龙"
+            )
+        elif active_objs:
+            guard_note = f"（留控制防仍存活的{fed_name}进场）" if (is_deficit and fed_alive) else ""
+            tips.append(f"进攻窗口：{reason}，{' / '.join(active_objs)}已在场，优先拿资源或拔最近外塔{guard_note}")
         elif open_outers:
-            tips.append(f"推进窗口：{reason}，优先抱团推敌方{open_outers[0]}一塔吃赏金")
+            tips.append(f"推进窗口：{reason}，优先抱团拔敌方{open_outers[0]}一塔吃赏金，拿完即撤")
         else:
-            tips.append(f"推进窗口：{reason}，立刻推线入侵敌方野区反野并压二塔/高地血量")
+            tips.append(f"推进窗口：{reason}，把兵线推过河道反敌方半区野怪并压外塔血量")
 
     # 4) 少打多避战拦阻
     elif enemy_alive - my_alive >= 2 and len(enemy_players) >= 3:
-        tips.append(f"避战警告：我方场上少人({my_alive}打{enemy_alive})，严禁接团或脸探河道，退守塔下清安全线等队友复活")
+        tips.append(f"避战警告：我方场上少人({my_alive}打{enemy_alive})，严禁接团或进无视野河道，退守安全塔下止损等队友复活")
 
-    # 5) 关键资源刷新前 40~85 秒黄金回城补给窗
+    # 5) 关键资源刷新前 25~85 秒调度（区分顺逆风、是否决胜资源、打野/辅助/线上职责）
     if upcoming_objs:
         u = upcoming_objs[0]
         rem = int(u["spawnsInSec"])
+        must_contest = u["name"] in ("远古巨龙", "男爵") or (u["name"] == "小龙" and enemy_dragons >= 3) or soul_claimed
         need_recall = (
-            cur_gold >= 1300
-            or (isinstance(hp_pct, int) and hp_pct < 50)
+            cur_gold >= 1500
+            or (isinstance(hp_pct, int) and hp_pct < 48)
             or (isinstance(mana_pct, int) and mana_pct < 25)
         )
-        if need_recall and rem >= 40:
+        if is_deficit and not must_contest:
+            exchange_act = "去另一侧刷野或换资源发育" if is_jungler else ("做好自家野区防守真眼保C位发育" if is_support else "在另一侧收安全兵线换经济")
             tips.append(
-                f"战前整备：{u['name']}还有{rem}秒刷新，你当前现金{cur_gold}金/状态不满，立刻推完眼前兵线回城出装再提前占河道视野"
+                f"逆风放龙换发育：{u['name']}还有{rem}秒刷新，我方装备落后({team_gold_diff:+d}金)且非敌方龙魂点，严禁去河道埋伏硬接，果断放掉{exchange_act}"
             )
+        elif is_deficit and must_contest:
+            if need_recall and rem >= 45 and not recent_fight:
+                tips.append(f"决胜团整备：{u['name']}还有{rem}秒刷新，{recall_prep}，出门抱团隔墙做视野切忌单人探草")
+            else:
+                tips.append(
+                    f"决胜资源防守：{u['name']}还有{rem}秒刷新，抱团隔墙点视野，留关键控制盯防敌方{fed_name or '核心输出'}，严禁落单先手白给"
+                )
         else:
-            tips.append(f"资源准备：{u['name']}还有{rem}秒刷新，先把邻近兵线推过河道，利用精灵之光做好入口视野")
+            if need_recall and rem >= 42 and not recent_fight:
+                tips.append(f"战前整备：{u['name']}还有{rem}秒刷新，当前现金{cur_gold}金/状态不满，{recall_prep}再提前占河道视野")
+            elif is_jungler:
+                tips.append(f"资源控图：{u['name']}还有{rem}秒刷新，刷干净同侧野区留好惩戒，联动中辅占河道入口视野")
+            elif is_support:
+                tips.append(f"视野布控：{u['name']}还有{rem}秒刷新，带真眼配合打野利用精灵之光点亮河道草丛")
+            else:
+                tips.append(f"资源准备：{u['name']}还有{rem}秒刷新，先把本路兵线推过河道拿线权，再向河道靠拢")
 
-    # 6) 平时状态枯竭或高额未花现金滞留
-    if not tips:
-        if isinstance(hp_pct, int) and hp_pct <= 28:
-            tips.append(f"残血危险：当前血量仅{hp_pct}%，极易被越塔或游走收割，立刻后撤回城补给")
-        elif isinstance(mana_pct, int) and mana_pct <= 15:
-            tips.append(f"空蓝滞留：当前蓝量仅{mana_pct}%，没有技能换血或逃生，清完安全兵就回城")
-        elif cur_gold >= 1900:
-            tips.append(f"巨款未花：兜里攒了{cur_gold}金没转化为装备，抓紧推完这波线回城消费")
+    # 6) 脱战状态下血蓝见底或高额现金滞留（交战中绝不瞎喊回城）
+    if not tips and not recent_fight:
+        if isinstance(hp_pct, int) and hp_pct <= 25:
+            tips.append(f"残血补给：当前血量仅{hp_pct}%，拉出危险区回城补满状态防被收割")
+        elif isinstance(mana_pct, int) and mana_pct <= 14:
+            tips.append(f"空蓝补给：当前蓝量仅{mana_pct}%，脱离交战区回城补蓝")
+        elif cur_gold >= 2100:
+            tips.append(f"巨款换装：兜里已攒{cur_gold}金现金，{recall_prep}")
 
-    # 7) 中期破塔转线与水晶超级兵运营（8 分钟后提供明确去向）
+    # 7) 中期破塔转线、逆风止损与水晶超级兵运营（8 分钟后提供明确去向）
     if gtime >= 480 and len(tips) < 2:
         enemy_down_inhibs = [d["lane"] for d in down_inhibs if d.get("ownerSide") == "enemyTeam"]
         my_down_inhibs = [d["lane"] for d in down_inhibs if d.get("ownerSide") == "myTeam"]
@@ -1298,7 +1417,20 @@ def build_tactical_guidance(
                 f"兵线运营：敌方{'/'.join(enemy_down_inhibs)}水晶已破有超级兵压力，别在该路硬越门牙，转控大龙/小龙或推其余分路外塔"
             )
         elif my_down_inhibs:
-            tips.append(f"防守止损：我方{'/'.join(my_down_inhibs)}水晶已破，先清理高地超级兵再抱团守资源视野，切勿分散单走")
+            tips.append(f"防守止损：我方{'/'.join(my_down_inhibs)}水晶已破，先清理高地超级兵再抱团守野区入口视野，切勿分散单走")
+        elif is_deficit:
+            if is_jungler:
+                tips.append(
+                    f"逆风打野运营：团队装备落后({team_gold_diff:+d}金)，收缩刷自家有塔保护半区野怪，留控制技能反蹲敌方越塔抓机会拿终结赏金"
+                )
+            elif is_support:
+                tips.append(
+                    f"逆风视野保护：团队装备落后({team_gold_diff:+d}金)，真眼封住自家野区入口防绕后，团战留控制盯死敌方{fed_name or '突进核心'}"
+                )
+            else:
+                tips.append(
+                    f"逆风收线发育：团队装备落后({team_gold_diff:+d}金)，把兵线控在己方安全塔前发育，敌方{fed_name or '主力'}没露头绝不单带过河"
+                )
         elif my_lane and enemy_front.get(my_lane) != "一塔" and open_outers:
             tips.append(
                 f"转线换塔：你原本所在{my_lane}敌方一塔已拔，避免单线过河深带被抓，优先转去敌方{open_outers[0]}推一塔解放地图"
@@ -1403,8 +1535,18 @@ def get_live_game_summary() -> dict[str, Any]:
                 ],
             }
 
+    build_plan = meta_sync.plan_coherent_build(
+        local_summary.get("championName"),
+        local_summary.get("positionZh"),
+        local_player.get("items") or [],
+        enemy_players,
+    )
+    if build_plan:
+        local_summary["buildPlan"] = build_plan
+
     lane_structures = live_game.get("laneStructures") or {}
     obj_timers = live_game.get("objectiveTimers") or []
+    recent_events = live_game.get("events", [])[-10:]
     tactical_action = build_tactical_guidance(
         game_time_sec=live_game.get("gameTimeSec"),
         local_player=local_summary,
@@ -1414,6 +1556,8 @@ def get_live_game_summary() -> dict[str, Any]:
         objective_timers_list=obj_timers,
         lane_structures=lane_structures,
         economy_summary=economy_summary,
+        objectives_summary=live_game.get("objectivesSummary"),
+        recent_events=recent_events,
     )
 
     out_live: dict[str, Any] = {
@@ -1430,7 +1574,7 @@ def get_live_game_summary() -> dict[str, Any]:
         "mapTerrain": live_game.get("mapTerrain"),
         "localPlayer": local_summary,
         "teams": teams,
-        "recentEvents": live_game.get("events", [])[-10:],
+        "recentEvents": recent_events,
     }
     out = {
         "schemaVersion": state["schemaVersion"],
@@ -1472,6 +1616,16 @@ def _find_match_participant(raw: dict[str, Any], my_puuid: str | None, my_summon
     return participants[0]
 
 
+def _is_remake_match(duration: Any, stats: dict[str, Any]) -> bool:
+    """判定是否为开局挂机/少人重开局：
+    1) 客户端明确标记 gameEndedInEarlySurrender=True（注意：敌方重开时本方 stats.win 常为 True，必须优先判重开）；
+    2) 或对局时长不足 300 秒（5 分钟内结束的异常短局）。
+    """
+    if bool(stats.get("gameEndedInEarlySurrender")):
+        return True
+    return isinstance(duration, (int, float)) and duration < 300
+
+
 def normalize_match(raw: dict[str, Any], local_participant: dict[str, Any] | None = None) -> dict[str, Any]:
     participant = local_participant or ((raw.get("participants") or [{}])[0])
     stats = participant.get("stats") or {}
@@ -1480,7 +1634,7 @@ def normalize_match(raw: dict[str, Any], local_participant: dict[str, Any] | Non
     items = [stats.get(f"item{i}") for i in range(7)]
     perks = [stats.get(f"perk{i}") for i in range(6)]
     cid = participant.get("championId")
-    if isinstance(duration, (int, float)) and duration < 300:
+    if _is_remake_match(duration, stats):
         res = "remake"
     else:
         res = "win" if win is True else "loss" if win is False else "unknown"
@@ -1543,13 +1697,131 @@ def get_recent_match(limit: int = 5) -> dict[str, Any]:
 # ---------- 赛后报告 ----------
 
 def _position_of(p: dict[str, Any]) -> str:
-    """分路：时间线 lane 优先；短局 lane 常为 NONE，带惩戒的认作打野。"""
-    lane = (p.get("timeline") or {}).get("lane") or ""
-    if lane in POSITION_ZH and lane and lane != "NONE":
-        return lane
+    """单人分路兜底：带工资装或 DUO_SUPPORT 认辅助；带惩戒认打野；否则看 timeline.lane。"""
+    st = p.get("stats") or {}
+    tl = p.get("timeline") or {}
+    for key in ("teamPosition", "individualPosition", "assignedPosition"):
+        raw_pos = str(p.get(key) or st.get(key) or "").upper()
+        if raw_pos in CANONICAL_POS_MAP:
+            return CANONICAL_POS_MAP[raw_pos]
+    if any(int(st.get(f"item{i}") or 0) in SUPPORT_ITEM_IDS for i in range(7)):
+        return "UTILITY"
     if SMITE_SPELL_ID in (p.get("spell1Id"), p.get("spell2Id")):
         return "JUNGLE"
+    role = str(tl.get("role") or "").upper()
+    lane = str(tl.get("lane") or "").upper()
+    if role == "DUO_SUPPORT":
+        return "UTILITY"
+    if lane in CANONICAL_POS_MAP:
+        return CANONICAL_POS_MAP[lane]
     return ""
+
+
+def _resolve_match_team_positions(team_parts: list[dict[str, Any]]) -> dict[int, str]:
+    """整队 5 人位置联合消歧：
+    解决 LCU 赛后战绩把游走频繁的无惩戒上单/中单（如潘森）误标 timeline.lane=JUNGLE，
+    以及把下路双人组里的辅助（牛头/芮尔）统统标为 BOTTOM（下路）导致对位错乱的问题。"""
+    if not team_parts:
+        return {}
+    if len(team_parts) < 5:
+        return {int(p.get("participantId") or i): _position_of(p) for i, p in enumerate(team_parts)}
+
+    assigned: dict[int, str] = {}
+    used_roles: set[str] = set()
+
+    def _pid(p: dict[str, Any], idx: int) -> int:
+        return int(p.get("participantId") or (idx + 1))
+
+    def _total_cs(p: dict[str, Any]) -> int:
+        ps = p.get("stats") or {}
+        return int(ps.get("totalMinionsKilled") or 0) + int(ps.get("neutralMinionsKilled") or 0)
+
+    # 0) 若客户端直接带了唯一明确的 teamPosition，优先采纳
+    for idx, p in enumerate(team_parts):
+        st = p.get("stats") or {}
+        for key in ("teamPosition", "individualPosition"):
+            rp = CANONICAL_POS_MAP.get(str(p.get(key) or st.get(key) or "").upper())
+            if rp and rp not in used_roles:
+                assigned[_pid(p, idx)] = rp
+                used_roles.add(rp)
+                break
+
+    # 1) 打野（JUNGLE）：优先认召唤师技能带惩戒的人（若多人带惩戒按野怪击杀数最高者定）
+    if "JUNGLE" not in used_roles:
+        smite_cands = [
+            (idx, p) for idx, p in enumerate(team_parts)
+            if _pid(p, idx) not in assigned and SMITE_SPELL_ID in (p.get("spell1Id"), p.get("spell2Id"))
+        ]
+        if smite_cands:
+            j_idx, j_p = max(smite_cands, key=lambda ip: int(((ip[1].get("stats") or {}).get("neutralMinionsKilled")) or 0))
+            assigned[_pid(j_p, j_idx)] = "JUNGLE"
+            used_roles.add("JUNGLE")
+
+    # 2) 辅助（UTILITY）：优先认背包有辅助装，其次认 timeline.role == DUO_SUPPORT
+    if "UTILITY" not in used_roles:
+        sup_cands = []
+        for idx, p in enumerate(team_parts):
+            pid_val = _pid(p, idx)
+            if pid_val in assigned:
+                continue
+            ps = p.get("stats") or {}
+            tl = p.get("timeline") or {}
+            has_sup_item = any(int(ps.get(f"item{i}") or 0) in SUPPORT_ITEM_IDS for i in range(7))
+            is_duo_sup = str(tl.get("role") or "").upper() == "DUO_SUPPORT"
+            if has_sup_item or is_duo_sup:
+                sup_cands.append((1 if has_sup_item else 0, -_total_cs(p), idx, p))
+        if sup_cands:
+            sup_cands.sort(reverse=True)
+            _, _, s_idx, s_p = sup_cands[0]
+            assigned[_pid(s_p, s_idx)] = "UTILITY"
+            used_roles.add("UTILITY")
+
+    # 3) 上 / 中 / 下（TOP / MIDDLE / BOTTOM）：按 timeline.lane 归位（无惩戒但被标成 JUNGLE 的游走线暂留空待补齐缺口）
+    lane_buckets: dict[str, list[tuple[int, dict[str, Any]]]] = {"TOP": [], "MIDDLE": [], "BOTTOM": []}
+    for idx, p in enumerate(team_parts):
+        pid_val = _pid(p, idx)
+        if pid_val in assigned:
+            continue
+        raw_ln = CANONICAL_POS_MAP.get(str(((p.get("timeline") or {}).get("lane")) or "").upper(), "")
+        if raw_ln in lane_buckets:
+            lane_buckets[raw_ln].append((idx, p))
+
+    # 若下路桶同时剩 2 人且辅助尚未选出，补刀低者归辅助、补刀高者归下路
+    if "UTILITY" not in used_roles and len(lane_buckets["BOTTOM"]) >= 2:
+        bot_sorted = sorted(lane_buckets["BOTTOM"], key=lambda ip: _total_cs(ip[1]))
+        s_idx, s_p = bot_sorted[0]
+        assigned[_pid(s_p, s_idx)] = "UTILITY"
+        used_roles.add("UTILITY")
+        lane_buckets["BOTTOM"] = bot_sorted[1:]
+
+    for ln_role in ("TOP", "MIDDLE", "BOTTOM"):
+        if ln_role in used_roles or not lane_buckets[ln_role]:
+            continue
+        best_idx, best_p = max(lane_buckets[ln_role], key=lambda ip: _total_cs(ip[1]))
+        assigned[_pid(best_p, best_idx)] = ln_role
+        used_roles.add(ln_role)
+
+    # 4) 补齐整队缺失的标准五路位置（例如游走潘森被标成 JUNGLE 后，自动归入本队唯一空缺的 TOP 上单）
+    remaining_players = [(idx, p) for idx, p in enumerate(team_parts) if _pid(p, idx) not in assigned]
+    missing_roles = [r for r in ("TOP", "MIDDLE", "BOTTOM", "JUNGLE", "UTILITY") if r not in used_roles]
+    if remaining_players and missing_roles:
+        # 若缺辅助，优先把剩余里补刀最少者填进辅助；若缺打野，把野怪最多者填进打野
+        if "UTILITY" in missing_roles and len(remaining_players) > 1:
+            s_idx, s_p = min(remaining_players, key=lambda ip: _total_cs(ip[1]))
+            assigned[_pid(s_p, s_idx)] = "UTILITY"
+            used_roles.add("UTILITY")
+            missing_roles.remove("UTILITY")
+            remaining_players = [(i, x) for i, x in remaining_players if _pid(x, i) != _pid(s_p, s_idx)]
+        if "JUNGLE" in missing_roles and len(remaining_players) > 1:
+            j_idx, j_p = max(remaining_players, key=lambda ip: int(((ip[1].get("stats") or {}).get("neutralMinionsKilled")) or 0))
+            assigned[_pid(j_p, j_idx)] = "JUNGLE"
+            used_roles.add("JUNGLE")
+            missing_roles.remove("JUNGLE")
+            remaining_players = [(i, x) for i, x in remaining_players if _pid(x, i) != _pid(j_p, j_idx)]
+        for (idx, p), role in zip(remaining_players, missing_roles):
+            assigned[_pid(p, idx)] = role
+
+    return assigned
 
 
 MONSTER_ZH = {"DRAGON": "小龙", "BARON_NASHOR": "男爵", "RIFTHERALD": "峡谷先锋",
@@ -1586,9 +1858,13 @@ def get_last_game_report() -> dict[str, Any]:
     mine = parts[pid]
     team = mine.get("teamId")
     s = mine.get("stats") or {}
-    lane = _position_of(mine)
     mates = [p for p in parts.values() if p.get("teamId") == team]
     foes = [p for p in parts.values() if p.get("teamId") != team]
+    pos_by_pid = {
+        **_resolve_match_team_positions(mates),
+        **_resolve_match_team_positions(foes),
+    }
+    lane = pos_by_pid.get(pid) or _position_of(mine)
     team_kills = sum((p.get("stats") or {}).get("kills", 0) for p in mates)
     enemy_kills = sum((p.get("stats") or {}).get("kills", 0) for p in foes)
     team_dmg = sum((p.get("stats") or {}).get("totalDamageDealtToChampions", 0) for p in mates) or 1
@@ -1597,9 +1873,10 @@ def get_last_game_report() -> dict[str, Any]:
 
     def player_row(p: dict[str, Any]) -> dict[str, Any]:
         ps = p.get("stats") or {}
+        p_lane = pos_by_pid.get(int(p.get("participantId") or 0)) or _position_of(p)
         return {
             "champion": _champ_zh(p.get("championId")),
-            "position": POSITION_ZH.get(_position_of(p), "未知"),
+            "position": POSITION_ZH.get(p_lane, "未知"),
             "kda": f'{ps.get("kills", 0)}/{ps.get("deaths", 0)}/{ps.get("assists", 0)}',
             "damageToChampions": ps.get("totalDamageDealtToChampions"),
             "damageTaken": ps.get("totalDamageTaken"),
@@ -1611,6 +1888,24 @@ def get_last_game_report() -> dict[str, Any]:
             "items": _items_zh(ps),
         }
 
+    duration_sec = d.get("gameDuration") or 0
+    is_remake = _is_remake_match(duration_sec, s)
+    afk_early_surrender = (not is_remake) and bool(s.get("gameEndedInIGNBSurrender"))
+    remake_reason: str | None = None
+    if is_remake:
+        my_early = bool(s.get("teamEarlySurrendered")) or any(
+            (p.get("stats") or {}).get("teamEarlySurrendered") for p in mates
+        )
+        foe_early = any((p.get("stats") or {}).get("teamEarlySurrendered") for p in foes)
+        if my_early:
+            remake_reason = "我方少人重开"
+        elif foe_early:
+            remake_reason = "敌方少人重开"
+        else:
+            remake_reason = "开局少人重开"
+    elif afk_early_surrender:
+        remake_reason = "中途挂机少人提前投降"
+
     report: dict[str, Any] = {
         "gameId": game_id,
         "endedAt": datetime.fromtimestamp(end_ms / 1000).strftime("%m-%d %H:%M") if end_ms else None,
@@ -1618,8 +1913,15 @@ def get_last_game_report() -> dict[str, Any]:
         "mode": (games[0].get("gameMode") or ""),
         "queueId": d.get("queueId"),
         "durationText": fmt_mmss(d.get("gameDuration")),
-        "result": "胜利" if s.get("win") else ("重开" if (d.get("gameDuration") or 0) < 300 else "失败"),
-        "surrender": bool(s.get("gameEndedInSurrender") or s.get("gameEndedInEarlySurrender")),
+        "result": "重开" if is_remake else ("胜利" if s.get("win") else "失败"),
+        "isRemake": is_remake,
+        "afkEarlySurrender": afk_early_surrender,
+        "remakeReason": remake_reason,
+        "surrender": bool(
+            s.get("gameEndedInSurrender")
+            or s.get("gameEndedInEarlySurrender")
+            or s.get("gameEndedInIGNBSurrender")
+        ),
         "teamScore": f"{team_kills}:{enemy_kills}",
         "me": {
             "champion": _champ_zh(mine.get("championId")),
@@ -1671,7 +1973,14 @@ def get_last_game_report() -> dict[str, Any]:
 
         mate_ids = [p["participantId"] for p in mates]
         foe_ids = [p["participantId"] for p in foes]
-        opp = next((p["participantId"] for p in foes if lane and _position_of(p) == lane), None)
+        opp = next(
+            (
+                p["participantId"]
+                for p in foes
+                if lane and (pos_by_pid.get(int(p.get("participantId") or 0)) or _position_of(p)) == lane
+            ),
+            None,
+        )
         gd: dict[str, Any] = {}
         for m in (10, 15, 20):
             a, b = gold_at(m, mate_ids), gold_at(m, foe_ids)
