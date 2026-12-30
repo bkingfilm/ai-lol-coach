@@ -23,14 +23,19 @@ from voice_coach import (
     EXAMPLE_QUESTIONS,
     LOG,
     MIN_COMMIT_MS,
+    MIN_UTTERANCE_PEAK,
+    MIN_VOICED_CHUNKS,
+    VOICED_CHUNK_MEAN,
+    VOICED_CHUNK_PEAK,
     Player,
     ProactiveTracker,
+    SmartMicStream,
+    _chunk_peak_and_mean,
     build_instructions,
     compact_state_for_llm,
     fetch_best_context,
     format_state_stamp,
     normalize_coach_mode,
-    pick_input_device,
     sync_startup_version_digest,
     voice_speaking_style,
 )
@@ -142,6 +147,7 @@ class DoubaoCoach:
         self.ws = None
         self.session_id = ""
         self.player: Player | None = None
+        self.mic: SmartMicStream | None = None
         self.recording = False
         self.ptt_down = False
         self.responding = False
@@ -204,6 +210,8 @@ class DoubaoCoach:
         self.peak_level = 0
         self.bytes_sent = 0
         self.voiced_chunks = 0
+        if self.mic is not None:
+            self.mic.begin_utterance()
         self.recording = True
         self._tracker.notify_user_activity()
         self._trigger_prefetch()
@@ -211,6 +219,10 @@ class DoubaoCoach:
 
     async def _stop_talking(self) -> None:
         try:
+            hw_peak = 0
+            if self.mic is not None:
+                hw_peak = self.mic.flush_best_if_unlocked()
+                self.mic.end_utterance()
             self.recording = False
             self._tracker.notify_user_activity()
             if self.ws is None:
@@ -220,19 +232,29 @@ class DoubaoCoach:
             while not self.mic_queue.empty():
                 queued_chunks.append(self.mic_queue.get_nowait())
             total_bytes = self.bytes_sent + sum(len(c) for c in queued_chunks)
-            if total_bytes < min_bytes:
+            obs_peak = max(self.peak_level, hw_peak)
+            mic_desc = self.mic.active_description if self.mic else "默认麦克风"
+            if total_bytes < min_bytes and self.voiced_chunks < MIN_VOICED_CHUNKS:
                 if self._pending_task and not self._pending_task.done():
                     self._pending_task.cancel()
                 await self._send(json_frame(515, {}, self.session_id))  # ClientInterrupt 清空上行残帧
                 self.log("（按键太短，已防误触忽略）")
                 return
-            if self.peak_level < 350 or self.voiced_chunks < 4:
+            if obs_peak < MIN_UTTERANCE_PEAK or self.voiced_chunks < MIN_VOICED_CHUNKS:
                 if self._pending_task and not self._pending_task.done():
                     self._pending_task.cancel()
                 if self.player:
                     self.player.beep("warn")
                 await self._send(json_frame(515, {}, self.session_id))
-                self.log("⚠ 未检测到有效人声（可能误触热键或麦克风未收音），本次零消耗跳过。")
+                if obs_peak <= 20:
+                    self.log(
+                        f"⚠ 麦克风完全静音（实测峰值 {obs_peak}，监听设备: {mic_desc}），"
+                        "请检查耳机电源/麦克风物理静音开关，或在面板「麦克风」下拉里切换。"
+                    )
+                else:
+                    self.log(
+                        f"⚠ 声音过轻或误触热键（实测峰值 {obs_peak}，设备: {mic_desc}），本次零消耗跳过。"
+                    )
                 return
             for chunk in queued_chunks:
                 self.bytes_sent += len(chunk)
@@ -356,26 +378,13 @@ class DoubaoCoach:
             except asyncio.TimeoutError:
                 self.log("[发送超时] 网络可能已断，等待自动重连…")
 
-    def _mic_callback(self, indata, frames, time_info, status) -> None:
+    def _mic_on_data(self, data: bytes) -> None:
         if self.recording and self.loop is not None:
-            data = bytes(indata)
-            samples = memoryview(data).cast("h")
-            n = len(samples)
-            if n > 0:
-                step = max(1, n // 40)
-                chunk_peak = 0
-                total_abs = 0
-                cnt = 0
-                for i in range(0, n, step):
-                    v = abs(samples[i])
-                    total_abs += v
-                    cnt += 1
-                    if v > chunk_peak:
-                        chunk_peak = v
-                if chunk_peak > self.peak_level:
-                    self.peak_level = chunk_peak
-                if chunk_peak >= 420 and (total_abs / max(1, cnt)) >= 140:
-                    self.voiced_chunks += 1
+            chunk_peak, mean_abs = _chunk_peak_and_mean(data)
+            if chunk_peak > self.peak_level:
+                self.peak_level = chunk_peak
+            if chunk_peak >= VOICED_CHUNK_PEAK and mean_abs >= VOICED_CHUNK_MEAN:
+                self.voiced_chunks += 1
             self.loop.call_soon_threadsafe(self.mic_queue.put_nowait, data)
 
     async def _mic_sender(self) -> None:
@@ -440,12 +449,14 @@ class DoubaoCoach:
         self.loop = asyncio.get_running_loop()
         self.player = Player(gain=self.gain, device=self.output_device)
 
-        input_dev = self.input_device if self.input_device is not None else pick_input_device()
-        mic = sd.RawInputStream(
-            samplerate=MIC_RATE, channels=1, dtype="int16",
-            blocksize=MIC_BLOCK, device=input_dev, callback=self._mic_callback,
+        self.mic = SmartMicStream(
+            samplerate=MIC_RATE,
+            blocksize=MIC_BLOCK,
+            device=self.input_device,
+            on_audio=self._mic_on_data,
+            log=self.log,
         )
-        mic.start()
+        self.mic.start()
 
         self._hooks.append(keyboard.on_press_key(self.ptt_scan, self._on_ptt_press))
         self._hooks.append(keyboard.on_release_key(self.ptt_scan, self._on_ptt_release))
@@ -531,11 +542,9 @@ class DoubaoCoach:
                 except Exception:
                     pass
             self._hooks.clear()
-            try:
-                mic.stop()
-                mic.close()
-            except Exception:
-                pass
+            if self.mic is not None:
+                self.mic.close()
+                self.mic = None
             if self.player:
                 self.player.close()
             self.log("引擎已停止。")

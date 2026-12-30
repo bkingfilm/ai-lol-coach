@@ -46,9 +46,12 @@ CHANNELS = 1
 DTYPE = "int16"
 BLOCK_MS = 50
 BLOCK_FRAMES = SAMPLE_RATE * BLOCK_MS // 1000
-MIN_COMMIT_MS = 350  # 至少按住 350ms 才算有效提问，拦截战斗中误擦反引号键（近 1/Tab/Esc）的零碎噪音
+MIN_COMMIT_MS = 280  # 至少按住 280ms 才算有效提问，拦截战斗中误擦反引号键的瞬时触碰，同时放行「打吗」「出啥」等短问
 MIN_COMMIT_BYTES = SAMPLE_RATE * 2 * MIN_COMMIT_MS // 1000
-MIN_VOICED_CHUNKS = 3  # 至少 3 个 50ms 语音块达到人声能量，过滤单次机械键盘敲击尖峰
+VOICED_CHUNK_PEAK = 130  # 兼容带硬件降噪门限的低增益游戏耳机麦（静音底噪通常仅 1~10，轻声说话峰值约 160~500）
+VOICED_CHUNK_MEAN = 22
+MIN_UTTERANCE_PEAK = 160
+MIN_VOICED_CHUNKS = 2  # 至少 2 个语音块有持续人声能量，过滤单次机械键盘敲击尖峰（仅占 1 块）
 MAX_DIALOGUE_ITEMS = 6  # 会话历史滑窗最多保留最近 3 轮问答（6 条消息），旧语音自动删除防滚雪球计费
 VOICE_TOOL_NAMES = {"get_current_items", "get_champion_info", "get_recent_match"}
 
@@ -592,8 +595,13 @@ def device_index_by_name(name: str, kind: str) -> int | None:
     return None
 
 
-def pick_input_device() -> int | None:
-    """自动找真实麦克风。单个直接用；多个各录 0.8 秒选电平最高的。"""
+def list_physical_input_candidates() -> list[tuple[int, str]]:
+    """列出所有真实物理麦克风候选（排除虚拟声卡/混音器/映射器），优先将系统默认录音设备排在首位。"""
+    default_in = None
+    try:
+        default_in = int(sd.default.device[0])
+    except Exception:
+        pass
     candidates: list[tuple[int, str]] = []
     for index, dev in enumerate(sd.query_devices()):
         name = dev["name"]
@@ -603,30 +611,209 @@ def pick_input_device() -> int | None:
             and not any(w in name.lower() for w in VIRTUAL_MIC_WORDS)
         ):
             candidates.append((index, name))
+    if default_in is not None:
+        candidates.sort(key=lambda item: (0 if item[0] == default_in else 1, item[0]))
+    return candidates
 
+
+def pick_input_device() -> int | None:
+    """兼容单设备回退查询：优先返回排首位的真实物理麦克风。"""
+    candidates = list_physical_input_candidates()
     if not candidates:
-        LOG("[input] 警告: 没找到任何真实麦克风，改用系统默认（可能收不到声音）。")
+        LOG("[input] 警告: 没找到真实物理麦克风，改用系统默认。")
         return None
-    if len(candidates) == 1:
-        LOG(f"[input] 自动选择麦克风: {candidates[0][1]}")
-        return candidates[0][0]
+    return candidates[0][0]
 
-    LOG(f"[input] 发现 {len(candidates)} 个麦克风，逐个测电平…")
-    best_index, best_name, best_level = candidates[0][0], candidates[0][1], -1.0
-    frames = int(0.8 * SAMPLE_RATE)
-    for index, name in candidates:
-        try:
-            rec = sd.rec(frames, samplerate=SAMPLE_RATE, channels=1, dtype="int16", device=index)
-            sd.wait()
-            samples = memoryview(rec.tobytes()).cast("h")
-            level = sum(abs(samples[i]) for i in range(0, len(samples), 40)) / (len(samples) / 40)
-            LOG(f"  - {name}  电平 {level:.0f}")
-            if level > best_level:
-                best_index, best_name, best_level = index, name, level
-        except Exception:
-            LOG(f"  - {name}  无法打开，跳过")
-    LOG(f"[input] 自动选择麦克风: {best_name}")
-    return best_index
+
+def _chunk_peak_and_mean(data: bytes) -> tuple[int, float]:
+    samples = memoryview(data).cast("h")
+    n = len(samples)
+    if n <= 0:
+        return 0, 0.0
+    step = max(1, n // 80)
+    peak = 0
+    total = 0
+    cnt = 0
+    for i in range(0, n, step):
+        v = abs(samples[i])
+        total += v
+        cnt += 1
+        if v > peak:
+            peak = v
+    return peak, total / max(1, cnt)
+
+
+class SmartMicStream:
+    """多麦克风动态自适应收音器：
+    解决电脑同时插着 USB 声卡转接线（如无麦耳机孔底噪=1）和无线游戏耳机（未说话时底噪也=1）导致启动静音测电平选错麦的顽疾。
+    - 指定具体设备时：只开该设备。
+    - 设为『自动』且存在多个物理麦时：同时监听最多 4 个真实物理麦，按下热键开口瞬间自动锁定真正有说话声的那支麦（并补齐本句前导缓冲帧，不吞第一个字）。
+    """
+
+    def __init__(
+        self,
+        *,
+        samplerate: int,
+        blocksize: int,
+        device: int | None,
+        on_audio,
+        log=None,
+    ) -> None:
+        self.samplerate = samplerate
+        self.blocksize = blocksize
+        self.explicit_device = device
+        self.on_audio = on_audio
+        self.log = log or LOG
+        self._streams: list[tuple[int | None, str, sd.RawInputStream]] = []
+        self._active_idx: int | None = None
+        self._active_name: str = "系统默认"
+        self._announced_idx: int | None = None
+        self._capturing = False
+        self._utterance_locked = False
+        self._prebuf: dict[int | None, list[bytes]] = {}
+        self._peaks: dict[int | None, int] = {}
+        self._lock = threading.Lock()
+
+    @property
+    def active_description(self) -> str:
+        if len(self._streams) <= 1:
+            return self._active_name
+        if self._utterance_locked:
+            return self._active_name
+        return " / ".join(name for _, name, _ in self._streams)
+
+    def start(self) -> None:
+        targets: list[tuple[int | None, str]] = []
+        if self.explicit_device is not None:
+            try:
+                nm = sd.query_devices(self.explicit_device)["name"]
+            except Exception:
+                nm = f"设备#{self.explicit_device}"
+            targets.append((self.explicit_device, nm))
+        else:
+            cands = list_physical_input_candidates()[:4]
+            if cands:
+                targets.extend(cands)
+            else:
+                targets.append((None, "系统默认"))
+
+        for dev_idx, dev_name in targets:
+            try:
+                st = sd.RawInputStream(
+                    samplerate=self.samplerate,
+                    channels=CHANNELS,
+                    dtype=DTYPE,
+                    blocksize=self.blocksize,
+                    device=dev_idx,
+                    callback=lambda indata, frames, ti, status, idx=dev_idx, nm=dev_name: self._cb(idx, nm, indata),
+                )
+                st.start()
+                self._streams.append((dev_idx, dev_name, st))
+            except Exception as exc:
+                self.log(f"[麦克风] 跳过无法打开的设备 {dev_name}: {exc}")
+
+        if not self._streams:
+            # 极端兜底：回退系统默认设备
+            st = sd.RawInputStream(
+                samplerate=self.samplerate,
+                channels=CHANNELS,
+                dtype=DTYPE,
+                blocksize=self.blocksize,
+                device=None,
+                callback=lambda indata, frames, ti, status: self._cb(None, "系统默认", indata),
+            )
+            st.start()
+            self._streams.append((None, "系统默认", st))
+
+        self._active_idx, self._active_name, _ = self._streams[0]
+        if len(self._streams) == 1:
+            self.log(f"[麦克风] 当前使用: {self._active_name}")
+        else:
+            names = " / ".join(nm for _, nm, _ in self._streams)
+            self.log(f"[麦克风] 自动多路监听已就绪（{names}），开口说话自动锁定有声麦")
+
+    def begin_utterance(self) -> None:
+        with self._lock:
+            self._capturing = True
+            self._utterance_locked = len(self._streams) <= 1
+            self._prebuf = {idx: [] for idx, _, _ in self._streams}
+            self._peaks = {idx: 0 for idx, _, _ in self._streams}
+
+    def end_utterance(self) -> None:
+        with self._lock:
+            self._capturing = False
+            self._prebuf.clear()
+
+    def _cb(self, dev_idx: int | None, dev_name: str, indata) -> None:
+        data = bytes(indata)
+        if len(self._streams) <= 1:
+            self.on_audio(data)
+            return
+
+        peak, mean_abs = _chunk_peak_and_mean(data)
+        to_emit: list[bytes] = []
+        announced_name: str | None = None
+
+        with self._lock:
+            if not self._capturing:
+                return
+            if peak > self._peaks.get(dev_idx, 0):
+                self._peaks[dev_idx] = peak
+
+            if not self._utterance_locked:
+                buf = self._prebuf.setdefault(dev_idx, [])
+                buf.append(data)
+                if len(buf) > 12:  # 保留最近 ~600ms 前导音频，切换瞬间不丢字头
+                    buf.pop(0)
+                if peak >= VOICED_CHUNK_PEAK and mean_abs >= VOICED_CHUNK_MEAN:
+                    # 找到真正有说话声的物理麦克风，立即锁定并吐出前导缓冲
+                    self._utterance_locked = True
+                    self._active_idx = dev_idx
+                    self._active_name = dev_name
+                    to_emit = list(buf)
+                    self._prebuf.clear()
+                    if self._announced_idx != dev_idx:
+                        self._announced_idx = dev_idx
+                        announced_name = dev_name
+                elif dev_idx == self._active_idx and len(buf) == 1:
+                    # 尚未达到锁定门限时暂不混叠多路，等待任一设备率先突破人声门限
+                    pass
+            elif dev_idx == self._active_idx:
+                to_emit = [data]
+
+        if announced_name:
+            self.log(f"[麦克风] 已自动锁定有声设备: {announced_name}")
+        for chunk in to_emit:
+            self.on_audio(chunk)
+
+    def flush_best_if_unlocked(self) -> int:
+        """若松手时仍未触发锁定（极轻声细语），挑峰值最高的那路缓冲补发，并返回全设备观测到的最高峰值。"""
+        to_emit: list[bytes] = []
+        max_peak = 0
+        with self._lock:
+            if self._peaks:
+                best_idx = max(self._peaks, key=lambda k: self._peaks[k])
+                max_peak = self._peaks[best_idx]
+                if not self._utterance_locked and best_idx in self._prebuf:
+                    to_emit = list(self._prebuf[best_idx])
+                    for idx, nm, _ in self._streams:
+                        if idx == best_idx:
+                            self._active_idx = idx
+                            self._active_name = nm
+                            break
+            self._prebuf.clear()
+        for chunk in to_emit:
+            self.on_audio(chunk)
+        return max_peak
+
+    def close(self) -> None:
+        for _, _, st in self._streams:
+            try:
+                st.stop()
+                st.close()
+            except Exception:
+                pass
+        self._streams.clear()
 
 
 class Player:
@@ -1276,6 +1463,7 @@ class VoiceCoach:
         self.loop: asyncio.AbstractEventLoop | None = None
         self.ws = None
         self.player: Player | None = None
+        self.mic: SmartMicStream | None = None
         self.recording = False
         self.ptt_down = False
         self.bytes_sent = 0
@@ -1302,9 +1490,8 @@ class VoiceCoach:
 
     # ---------- 麦克风 ----------
 
-    def _mic_callback(self, indata, frames, time_info, status) -> None:
+    def _mic_on_data(self, data: bytes) -> None:
         if self.recording and self.loop is not None:
-            data = bytes(indata)
             self.loop.call_soon_threadsafe(self.mic_queue.put_nowait, data)
 
     # ---------- 热键（keyboard 库回调线程） ----------
@@ -1365,6 +1552,8 @@ class VoiceCoach:
         self.bytes_sent = 0
         self.peak_level = 0
         self.voiced_chunks = 0
+        if self.mic is not None:
+            self.mic.begin_utterance()
         self.recording = True
         self._tracker.notify_user_activity()
         self._trigger_prefetch()
@@ -1374,6 +1563,10 @@ class VoiceCoach:
         return self.MIC_RATE * 2 * MIN_COMMIT_MS // 1000
 
     async def _stop_talking(self) -> None:
+        hw_peak = 0
+        if self.mic is not None:
+            hw_peak = self.mic.flush_best_if_unlocked()
+            self.mic.end_utterance()
         self.recording = False
         self._tracker.notify_user_activity()
         if self.ws is None:
@@ -1381,18 +1574,28 @@ class VoiceCoach:
         while not self.mic_queue.empty():
             chunk = self.mic_queue.get_nowait()
             await self._append_audio(chunk)
-        if self.bytes_sent < self._min_commit_bytes():
+        obs_peak = max(self.peak_level, hw_peak)
+        mic_desc = self.mic.active_description if self.mic else "默认麦克风"
+        if self.bytes_sent < self._min_commit_bytes() and self.voiced_chunks < MIN_VOICED_CHUNKS:
             if self._prefetch_task and not self._prefetch_task.done():
                 self._prefetch_task.cancel()
             await self._send({"type": "input_audio_buffer.clear"})
             self.log("（按键太短，已防误触忽略）")
             return
-        if self.peak_level < 350 or self.voiced_chunks < MIN_VOICED_CHUNKS:
+        if obs_peak < MIN_UTTERANCE_PEAK or self.voiced_chunks < MIN_VOICED_CHUNKS:
             if self._prefetch_task and not self._prefetch_task.done():
                 self._prefetch_task.cancel()
             if self.player:
                 self.player.beep("warn")
-            self.log("⚠ 未检测到有效人声（可能误触热键或麦克风未收音），本次零消耗跳过。")
+            if obs_peak <= 20:
+                self.log(
+                    f"⚠ 麦克风完全静音（实测峰值 {obs_peak}，监听设备: {mic_desc}），"
+                    "请检查耳机电源/麦克风物理静音开关，或在面板「麦克风」下拉里切换。"
+                )
+            else:
+                self.log(
+                    f"⚠ 声音过轻或误触热键（实测峰值 {obs_peak}，设备: {mic_desc}），本次零消耗跳过。"
+                )
             await self._send({"type": "input_audio_buffer.clear"})
             return
         await self._send({"type": "input_audio_buffer.commit"})
@@ -1451,23 +1654,11 @@ class VoiceCoach:
 
     async def _append_audio(self, chunk: bytes) -> None:
         self.bytes_sent += len(chunk)
-        samples = memoryview(chunk).cast("h")
-        n = len(samples)
-        if n > 0:
-            step = max(1, n // 80)
-            chunk_peak = 0
-            total_abs = 0
-            cnt = 0
-            for i in range(0, n, step):
-                v = abs(samples[i])
-                total_abs += v
-                cnt += 1
-                if v > chunk_peak:
-                    chunk_peak = v
-            if chunk_peak > self.peak_level:
-                self.peak_level = chunk_peak
-            if chunk_peak >= 420 and (total_abs / max(1, cnt)) >= 140:
-                self.voiced_chunks += 1
+        chunk_peak, mean_abs = _chunk_peak_and_mean(chunk)
+        if chunk_peak > self.peak_level:
+            self.peak_level = chunk_peak
+        if chunk_peak >= VOICED_CHUNK_PEAK and mean_abs >= VOICED_CHUNK_MEAN:
+            self.voiced_chunks += 1
         await self._send(
             {"type": "input_audio_buffer.append", "audio": base64.b64encode(chunk).decode("ascii")}
         )
@@ -1657,16 +1848,14 @@ class VoiceCoach:
         self.loop = asyncio.get_running_loop()
         self.player = Player(gain=self.gain, device=self.output_device)
 
-        input_dev = self.input_device if self.input_device is not None else pick_input_device()
-        mic = sd.RawInputStream(
+        self.mic = SmartMicStream(
             samplerate=self.MIC_RATE,
-            channels=CHANNELS,
-            dtype=DTYPE,
             blocksize=self.MIC_RATE * BLOCK_MS // 1000,
-            device=input_dev,
-            callback=self._mic_callback,
+            device=self.input_device,
+            on_audio=self._mic_on_data,
+            log=self.log,
         )
-        mic.start()
+        self.mic.start()
 
         self._hooks.append(keyboard.on_press_key(self.ptt_scan, self._on_ptt_press))
         self._hooks.append(keyboard.on_release_key(self.ptt_scan, self._on_ptt_release))
@@ -1746,11 +1935,9 @@ class VoiceCoach:
                 except Exception:
                     pass
             self._hooks.clear()
-            try:
-                mic.stop()
-                mic.close()
-            except Exception:
-                pass
+            if self.mic is not None:
+                self.mic.close()
+                self.mic = None
             if self.player:
                 self.player.close()
             self.log("引擎已停止。")

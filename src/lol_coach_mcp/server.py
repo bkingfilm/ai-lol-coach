@@ -91,16 +91,19 @@ def fmt_mmss(seconds: Any) -> str | None:
 
 
 def run_powershell(script: str) -> str:
+    utf8_script = "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; " + script
     result = subprocess.run(
-        ["powershell", "-NoProfile", "-Command", script],
+        ["powershell", "-NoProfile", "-Command", utf8_script],
         capture_output=True,
-        text=True,
         timeout=8,
         creationflags=0x08000000,  # CREATE_NO_WINDOW: GUI/exe 模式下不闪黑框
     )
-    if result.returncode != 0:
+    if result.returncode != 0 or not result.stdout:
         return ""
-    return result.stdout.strip()
+    try:
+        return result.stdout.decode("utf-8").strip()
+    except UnicodeDecodeError:
+        return result.stdout.decode("gb18030", errors="ignore").strip()
 
 
 def get_lcu_command_line() -> str:
