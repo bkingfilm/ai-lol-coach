@@ -335,8 +335,10 @@ class App:
         self.input_var = tk.StringVar(value=self.config["input_device"])
         self.input_combo = ttk.Combobox(sound, textvariable=self.input_var, state="readonly",
                                         values=["自动"] + vc.list_input_devices())
-        self.input_combo.grid(row=1, column=1, columnspan=2, sticky="we", pady=5)
+        self.input_combo.grid(row=1, column=1, sticky="we", pady=5)
         self.input_combo.bind("<<ComboboxSelected>>", lambda e: self._on_setting_changed())
+        self.test_mic_btn = ttk.Button(sound, text="测麦", width=6, command=self._test_mic)
+        self.test_mic_btn.grid(row=1, column=2, sticky="e", padx=(8, 0), pady=5)
 
         self._row_label(sound, 2, "声音输出")
         self.output_var = tk.StringVar(value=self.config["output_device"])
@@ -697,7 +699,79 @@ class App:
         if self.engine is not None and self._engine_signature() != self._active_signature:
             self._schedule_restart("热键已更新，正在重启教练…")
 
-    # ---------- 试听 ----------
+    # ---------- 测麦与试听 ----------
+
+    def _test_mic(self) -> None:
+        self.test_mic_btn.config(state="disabled")
+        sel = self.input_var.get()
+        self.log("● 正在测麦（请对着麦克风说句话，持续 1.8 秒，零 Token 本地回放）…")
+
+        def worker() -> None:
+            try:
+                rate = 24000
+                frames = int(1.8 * rate)
+                if sel != "自动":
+                    idx = vc.device_index_by_name(sel, "input")
+                    targets = [(idx, sel)]
+                else:
+                    cands = vc.list_physical_input_candidates()[:4]
+                    targets = cands if cands else [(None, "系统默认")]
+
+                results: list[tuple[int, str, bytes]] = []
+                streams = []
+                bufs: dict[int, list[bytes]] = {}
+                for t_i, (dev_idx, dev_name) in enumerate(targets):
+                    bufs[t_i] = []
+                    try:
+                        st = sd.RawInputStream(
+                            samplerate=rate,
+                            channels=1,
+                            dtype="int16",
+                            blocksize=1200,
+                            device=dev_idx,
+                            callback=lambda indata, f, ti, s, k=t_i: bufs[k].append(bytes(indata)),
+                        )
+                        st.start()
+                        streams.append((t_i, dev_name, st))
+                    except Exception as exc:
+                        self.log(f"  - {dev_name}: 打开失败 ({exc})")
+                import time
+                time.sleep(1.8)
+                for t_i, dev_name, st in streams:
+                    try:
+                        st.stop()
+                        st.close()
+                    except Exception:
+                        pass
+                    raw = b"".join(bufs.get(t_i) or [])
+                    pk, _ = vc._chunk_peak_and_mean(raw)
+                    results.append((pk, dev_name, raw))
+
+                if not results:
+                    self.log("⚠ 未找到可用麦克风设备。")
+                    return
+                summary = " ｜ ".join(f"{nm}: 峰值 {pk}" for pk, nm, _ in results)
+                self.log(f"[测麦结果] {summary}")
+                best_pk, best_nm, best_raw = max(results, key=lambda x: x[0])
+                if best_pk <= vc.DEAD_MIC_PEAK:
+                    self.log("⚠ 所有麦克风都是静音（峰值 ≤18），请检查耳机侧面的麦克风物理静音开关！")
+                    return
+                self.log(f"✔ 识别到有声麦：{best_nm}（正在为你回放刚才的录音…）")
+                boost = min(8.0, 6000.0 / max(best_pk, 1)) if best_pk < 3000 else 1.0
+                play_bytes = vc.scale_pcm16(best_raw, boost * float(self.gain_var.get()) * 0.5)
+                out_dev = None
+                if self.output_var.get() != "系统默认":
+                    out_dev = vc.device_index_by_name(self.output_var.get(), "output")
+                out_st = sd.RawOutputStream(samplerate=rate, channels=1, dtype="int16", device=out_dev)
+                out_st.start()
+                out_st.write(play_bytes)
+                out_st.close()
+            except Exception as exc:
+                self.log(f"测麦失败: {exc}")
+            finally:
+                self.root.after(0, lambda: self.test_mic_btn.config(state="normal"))
+
+        threading.Thread(target=worker, daemon=True).start()
 
     def _preview_voice(self) -> None:
         key = self.key_var.get().strip()

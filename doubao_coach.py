@@ -20,13 +20,10 @@ import websockets
 
 from src.lol_coach_mcp import dragon
 from voice_coach import (
+    DEAD_MIC_PEAK,
     EXAMPLE_QUESTIONS,
     LOG,
-    MIN_COMMIT_MS,
-    MIN_UTTERANCE_PEAK,
-    MIN_VOICED_CHUNKS,
-    VOICED_CHUNK_MEAN,
-    VOICED_CHUNK_PEAK,
+    MIN_HOLD_MS,
     Player,
     ProactiveTracker,
     SmartMicStream,
@@ -36,6 +33,7 @@ from voice_coach import (
     fetch_best_context,
     format_state_stamp,
     normalize_coach_mode,
+    scale_pcm16,
     sync_startup_version_digest,
     voice_speaking_style,
 )
@@ -154,7 +152,7 @@ class DoubaoCoach:
         self._responding_since = 0.0
         self.peak_level = 0
         self.bytes_sent = 0
-        self.voiced_chunks = 0
+        self._talk_started_at = 0.0
         self.mic_queue: asyncio.Queue[bytes] = asyncio.Queue()
         self._stopping = False
         self._hooks: list = []
@@ -207,9 +205,14 @@ class DoubaoCoach:
         if self.player:
             self.player.clear()
             self.player.beep("start")
+        while not self.mic_queue.empty():
+            try:
+                self.mic_queue.get_nowait()
+            except Exception:
+                break
         self.peak_level = 0
         self.bytes_sent = 0
-        self.voiced_chunks = 0
+        self._talk_started_at = time.monotonic()
         if self.mic is not None:
             self.mic.begin_utterance()
         self.recording = True
@@ -219,47 +222,46 @@ class DoubaoCoach:
 
     async def _stop_talking(self) -> None:
         try:
-            hw_peak = 0
-            if self.mic is not None:
-                hw_peak = self.mic.flush_best_if_unlocked()
-                self.mic.end_utterance()
+            hold_ms = (time.monotonic() - self._talk_started_at) * 1000.0 if self._talk_started_at else 0.0
             self.recording = False
+            hw_peak = 0
+            mic_desc = "默认麦克风"
+            extra_chunks: list[bytes] = []
+            if self.mic is not None:
+                mic_desc, hw_peak, extra_chunks = self.mic.finish_utterance()
             self._tracker.notify_user_activity()
             if self.ws is None:
                 return
-            min_bytes = MIC_RATE * 2 * MIN_COMMIT_MS // 1000
             queued_chunks: list[bytes] = []
             while not self.mic_queue.empty():
                 queued_chunks.append(self.mic_queue.get_nowait())
-            total_bytes = self.bytes_sent + sum(len(c) for c in queued_chunks)
-            obs_peak = max(self.peak_level, hw_peak)
-            mic_desc = self.mic.active_description if self.mic else "默认麦克风"
-            if total_bytes < min_bytes and self.voiced_chunks < MIN_VOICED_CHUNKS:
+            queued_chunks.extend(extra_chunks)
+
+            if hold_ms < MIN_HOLD_MS:
                 if self._pending_task and not self._pending_task.done():
                     self._pending_task.cancel()
-                await self._send(json_frame(515, {}, self.session_id))  # ClientInterrupt 清空上行残帧
-                self.log("（按键太短，已防误触忽略）")
+                await self._send(json_frame(515, {}, self.session_id))
+                self.log(f"（按太快松手了：仅按住 {int(hold_ms)} 毫秒，请【按住热键不放】说完再松开）")
                 return
-            if obs_peak < MIN_UTTERANCE_PEAK or self.voiced_chunks < MIN_VOICED_CHUNKS:
+
+            obs_peak = max([self.peak_level, hw_peak] + [_chunk_peak_and_mean(c)[0] for c in queued_chunks])
+            if obs_peak <= DEAD_MIC_PEAK:
                 if self._pending_task and not self._pending_task.done():
                     self._pending_task.cancel()
                 if self.player:
                     self.player.beep("warn")
                 await self._send(json_frame(515, {}, self.session_id))
-                if obs_peak <= 20:
-                    self.log(
-                        f"⚠ 麦克风完全静音（实测峰值 {obs_peak}，监听设备: {mic_desc}），"
-                        "请检查耳机电源/麦克风物理静音开关，或在面板「麦克风」下拉里切换。"
-                    )
-                else:
-                    self.log(
-                        f"⚠ 声音过轻或误触热键（实测峰值 {obs_peak}，设备: {mic_desc}），本次零消耗跳过。"
-                    )
+                self.log(
+                    f"⚠ 麦克风完全无声音（实测峰值 {obs_peak}，设备: {mic_desc}），"
+                    "请检查耳机麦物理静音开关，或点面板「测麦」检查设备。"
+                )
                 return
+
+            boost = min(10.0, 3600.0 / obs_peak) if obs_peak < 1600 else 1.0
             for chunk in queued_chunks:
-                self.bytes_sent += len(chunk)
-                await self._send(audio_frame(chunk, self.session_id))
-            # 若玩家说话时间超过 5 秒，松手时重新抓最新一帧覆盖旧预取
+                out_c = scale_pcm16(chunk, boost) if boost >= 1.4 else chunk
+                self.bytes_sent += len(out_c)
+                await self._send(audio_frame(out_c, self.session_id))
             if self._pending_task is None or time.monotonic() - self._pending_at > 5.0:
                 self._trigger_prefetch()
             await self._send(json_frame(400, {}, self.session_id))  # EndASR
@@ -320,7 +322,7 @@ class DoubaoCoach:
         content = self._compact_state(state, slim_proactive=False)
         rag = json.dumps(
             [{
-                "title": f"战局快照 {stamp}",
+                "title": f"实时战局背景参考（优先正面回答玩家刚才的问题） {stamp}",
                 "content": content,
             }],
             ensure_ascii=False,
@@ -380,11 +382,9 @@ class DoubaoCoach:
 
     def _mic_on_data(self, data: bytes) -> None:
         if self.recording and self.loop is not None:
-            chunk_peak, mean_abs = _chunk_peak_and_mean(data)
+            chunk_peak, _ = _chunk_peak_and_mean(data)
             if chunk_peak > self.peak_level:
                 self.peak_level = chunk_peak
-            if chunk_peak >= VOICED_CHUNK_PEAK and mean_abs >= VOICED_CHUNK_MEAN:
-                self.voiced_chunks += 1
             self.loop.call_soon_threadsafe(self.mic_queue.put_nowait, data)
 
     async def _mic_sender(self) -> None:

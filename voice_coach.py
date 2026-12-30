@@ -46,12 +46,9 @@ CHANNELS = 1
 DTYPE = "int16"
 BLOCK_MS = 50
 BLOCK_FRAMES = SAMPLE_RATE * BLOCK_MS // 1000
-MIN_COMMIT_MS = 280  # 至少按住 280ms 才算有效提问，拦截战斗中误擦反引号键的瞬时触碰，同时放行「打吗」「出啥」等短问
-MIN_COMMIT_BYTES = SAMPLE_RATE * 2 * MIN_COMMIT_MS // 1000
-VOICED_CHUNK_PEAK = 130  # 兼容带硬件降噪门限的低增益游戏耳机麦（静音底噪通常仅 1~10，轻声说话峰值约 160~500）
-VOICED_CHUNK_MEAN = 22
-MIN_UTTERANCE_PEAK = 160
-MIN_VOICED_CHUNKS = 2  # 至少 2 个语音块有持续人声能量，过滤单次机械键盘敲击尖峰（仅占 1 块）
+MIN_HOLD_MS = 180  # 仅拦截 <180ms 的瞬时误擦；按住 >=180ms 且非死静音一律放行，绝不误吞玩家正常短问
+DEAD_MIC_PEAK = 18  # 硬件静音底噪通常为 1~10；高于 18 即视为有真实声音输入（低音量麦自动做软件增益补偿）
+VOICED_LOCK_PEAK = 90  # 多麦并存时，任一物理麦峰值率先突破 90 即自动锁定该有声麦
 MAX_DIALOGUE_ITEMS = 6  # 会话历史滑窗最多保留最近 3 轮问答（6 条消息），旧语音自动删除防滚雪球计费
 VOICE_TOOL_NAMES = {"get_current_items", "get_champion_info", "get_recent_match"}
 
@@ -183,28 +180,30 @@ def _build_base_rules(*, voice: str = "", has_tools: bool = True) -> str:
 
     return f"""{persona}
 
-核心铁律：
-1. 只依据最新一条[战局快照]作答，更早轮次的数字全部作废；头部时间即此刻真实采集时间，没读到就直说。
-2. 对局中(含 live)：围绕快照里的 call(系统算好的最高优行动)直接替玩家拍板「现在去哪干什么」：
-   - 看 alive(存活比)、各人[死Xs]、goldDiff(我减敌成装差)、fedEnemy(敌头号大爹)与 me.vs(对位等级/装差)定接团或避战；
-   - 看 lanes(可推敌塔/破损水晶)指明具体转哪条路；看 me.gold(未花超1300~1800催回城出装)、hp/蓝量、ult、items；
-   - 看 timers(小龙/远古龙/08:00巢虫/15:00先锋/20:00男爵倒计时)与 obj；若有 patch(本局英雄近期改动)顺势参考。
-   - 仅有阵容无 live 时属加载过渡，不编KDA/经济，需实时战况让玩家口述一句话。
-3. myTeam是我方，enemyTeam是敌方。选人看 champSelect(myTurn/vs/warnings/myRunes)，结合本赛季分路任务检查惩戒、伤害结构与符文。
-4. 严禁心算加减或时间：直接念快照算好的 time、timers、goldDiff。
+核心铁律（最高优先级：有问必答，严禁答非所问！）：
+1. 区分【玩家语音提问】与【系统主动提醒】：
+   - 当玩家开口提问或追问时（例如"你怎么看出来他肥？""为什么这么出？""他几件套了？""我该买啥？"），第一句必须 100% 正面、直接回答玩家问的那个问题本身！玩家问判断依据，就直接报快照里对应的等级、KDA、补刀、装备名与成装金币数解释清楚；严禁无视玩家问题去背诵快照里的 call（行动参考）！
+   - 快照里的 call 仅在玩家问"现在去哪/干嘛"或收到[系统主动提醒]时才作为主答建议。
+2. 只依据最新一份[战局参考快照]里的真实数字作答，更早轮次的数字全部作废；头部时间即此刻真实采集时间，没读到就直说。
+3. 快照字段说明（对局含 live）：
+   - alive(存活比)、各人[死Xs]、goldDiff(我减敌成装差)、fedEnemy(敌头号大爹含等级/KDA/成装金币/装备)与 me.vs(对位等级/成装差/敌装)；
+   - lanes(可推敌塔/破损水晶)、me(未花金币/成装金币/血蓝%/大招/装备/视野)、myTeam/enemyTeam(10人实时等级/KDA/补刀/装金/装备)；
+   - timers(小龙/远古龙/08:00巢虫/15:00先锋/20:00男爵倒计时)、obj 与 patch(本局英雄近期改动)。
+   - 仅有阵容无 live 时属加载过渡，不编KDA/经济；选人看 champSelect(myTurn/vs/warnings/myRunes)与分路任务。
+4. 严禁心算加减或时间：直接念快照算好的 time、timers、goldDiff、装金。
 5. 赛后复盘(含 lastGame)：若 result 为「重开」或 afkEarlySurrender 为真，属有人挂机少人重开/提前投降，仅当玩家主动问起时一句话带过「刚才那局少人重开了，直接排下一把就行」，严禁硬套比分、经济差、小龙先锋或阵亡数据；正常完赛局只用报告真实数字，先点输赢主因，再给下一把一条具体改动。
 {tool_rule}
 """
 
 
 _STYLE_RULES = {
-    "简洁": "7. 只答所问，1~2句直接给动作，不补额外信息，不报KDA除非被问。\n",
+    "简洁": "7. 紧扣玩家所问，1~2句直接答清，不补无关信息。\n",
     "中等": (
-        "7. 首句直接拍板，第二句给动作；若存在紧迫人数差、巨款未花或临近资源刷新，用'另外'补1句，全程最多3句，不报流水账KDA。\n"
+        "7. 第一句必须正面答清玩家问的事；仅当玩家问宏观打法或场上出现生死级紧急情况（如马上刷龙/少人危险）时，才用'另外'补1句，全程最多3句。\n"
     ),
     "复杂": (
-        "7. 首句直接替玩家拍板(打/不打/出啥/去哪路)，再用'另外'或'注意'补最多2条当下最要命情报"
-        "(按序挑：资源倒计时与推线视野 > 存活人数差与多打少/避战 > 装备差/未花现金/敌方最肥威胁 > 转线与针对装)，全程最多5句，禁报流水账。\n"
+        "7. 第一句必须正面回答玩家刚才问的具体问题（问原因就讲清数据依据，问决策就直接拍板，绝不绕开问题自说自话）；"
+        "若玩家是在追问原因/数据，答透即可，不要强行塞无关的指挥；若玩家问局势/怎么打，答完后可用'另外'补最多1~2条紧迫实战情报（资源倒计时/人数差/巨款回城/敌方大爹克制装），全程最多4~5句。\n"
     ),
 }
 
@@ -752,18 +751,48 @@ class SmartMicStream:
             self._prebuf = {idx: [] for idx, _, _ in self._streams}
             self._peaks = {idx: 0 for idx, _, _ in self._streams}
 
-    def end_utterance(self) -> None:
+    def finish_utterance(self) -> tuple[str, int, list[bytes]]:
+        """同步结束本轮收音，直接返回 (选中的麦克风名, 观测最高峰值, 尚未吐出的完整缓冲帧列表)。
+        彻底杜绝异步 call_soon_threadsafe 尚未执行导致的 bytes_sent=0 假『按键太短』丢帧 bug，并对轻声麦自动做软件增益放大。
+        """
+        to_emit: list[bytes] = []
+        max_peak = 0
+        chosen_name = self._active_name
         with self._lock:
             self._capturing = False
+            if self._peaks:
+                best_idx = max(self._peaks, key=lambda k: self._peaks[k])
+                max_peak = self._peaks[best_idx]
+                if not self._utterance_locked and best_idx in self._prebuf:
+                    to_emit = list(self._prebuf[best_idx])
+                    for idx, nm, _ in self._streams:
+                        if idx == best_idx:
+                            self._active_idx = idx
+                            self._active_name = nm
+                            chosen_name = nm
+                            break
+                else:
+                    chosen_name = self._active_name
             self._prebuf.clear()
+
+        if DEAD_MIC_PEAK < max_peak < 1800 and to_emit:
+            boost = min(10.0, 3600.0 / max(max_peak, 1))
+            if boost >= 1.4:
+                to_emit = [scale_pcm16(c, boost) for c in to_emit]
+        return chosen_name, max_peak, to_emit
 
     def _cb(self, dev_idx: int | None, dev_name: str, indata) -> None:
         data = bytes(indata)
+        peak, mean_abs = _chunk_peak_and_mean(data)
         if len(self._streams) <= 1:
+            with self._lock:
+                if not self._capturing:
+                    return
+                if peak > self._peaks.get(dev_idx, 0):
+                    self._peaks[dev_idx] = peak
             self.on_audio(data)
             return
 
-        peak, mean_abs = _chunk_peak_and_mean(data)
         to_emit: list[bytes] = []
         announced_name: str | None = None
 
@@ -776,10 +805,9 @@ class SmartMicStream:
             if not self._utterance_locked:
                 buf = self._prebuf.setdefault(dev_idx, [])
                 buf.append(data)
-                if len(buf) > 12:  # 保留最近 ~600ms 前导音频，切换瞬间不丢字头
+                if len(buf) > 600:  # 最多完整保留约 30 秒单句录音，绝不中途截断成 600ms
                     buf.pop(0)
-                if peak >= VOICED_CHUNK_PEAK and mean_abs >= VOICED_CHUNK_MEAN:
-                    # 找到真正有说话声的物理麦克风，立即锁定并吐出前导缓冲
+                if peak >= VOICED_LOCK_PEAK and mean_abs >= 14:
                     self._utterance_locked = True
                     self._active_idx = dev_idx
                     self._active_name = dev_name
@@ -788,9 +816,6 @@ class SmartMicStream:
                     if self._announced_idx != dev_idx:
                         self._announced_idx = dev_idx
                         announced_name = dev_name
-                elif dev_idx == self._active_idx and len(buf) == 1:
-                    # 尚未达到锁定门限时暂不混叠多路，等待任一设备率先突破人声门限
-                    pass
             elif dev_idx == self._active_idx:
                 to_emit = [data]
 
@@ -798,26 +823,6 @@ class SmartMicStream:
             self.log(f"[麦克风] 已自动锁定有声设备: {announced_name}")
         for chunk in to_emit:
             self.on_audio(chunk)
-
-    def flush_best_if_unlocked(self) -> int:
-        """若松手时仍未触发锁定（极轻声细语），挑峰值最高的那路缓冲补发，并返回全设备观测到的最高峰值。"""
-        to_emit: list[bytes] = []
-        max_peak = 0
-        with self._lock:
-            if self._peaks:
-                best_idx = max(self._peaks, key=lambda k: self._peaks[k])
-                max_peak = self._peaks[best_idx]
-                if not self._utterance_locked and best_idx in self._prebuf:
-                    to_emit = list(self._prebuf[best_idx])
-                    for idx, nm, _ in self._streams:
-                        if idx == best_idx:
-                            self._active_idx = idx
-                            self._active_name = nm
-                            break
-            self._prebuf.clear()
-        for chunk in to_emit:
-            self.on_audio(chunk)
-        return max_peak
 
     def close(self) -> None:
         for _, _, st in self._streams:
@@ -1504,7 +1509,7 @@ class VoiceCoach:
         self.ptt_down = False
         self.bytes_sent = 0
         self.peak_level = 0
-        self.voiced_chunks = 0
+        self._talk_started_at = 0.0
         self.responding = False
         self.mic_queue: asyncio.Queue[bytes] = asyncio.Queue()
         self._stopping = False
@@ -1585,9 +1590,14 @@ class VoiceCoach:
             self.player.clear()
             self.player.beep("start")
         await self._send({"type": "input_audio_buffer.clear"})
+        while not self.mic_queue.empty():
+            try:
+                self.mic_queue.get_nowait()
+            except Exception:
+                break
         self.bytes_sent = 0
         self.peak_level = 0
-        self.voiced_chunks = 0
+        self._talk_started_at = time.monotonic()
         if self.mic is not None:
             self.mic.begin_utterance()
         self.recording = True
@@ -1595,48 +1605,57 @@ class VoiceCoach:
         self._trigger_prefetch()
         self.log("● 录音中…")
 
-    def _min_commit_bytes(self) -> int:
-        return self.MIC_RATE * 2 * MIN_COMMIT_MS // 1000
-
     async def _stop_talking(self) -> None:
-        hw_peak = 0
-        if self.mic is not None:
-            hw_peak = self.mic.flush_best_if_unlocked()
-            self.mic.end_utterance()
+        hold_ms = (time.monotonic() - self._talk_started_at) * 1000.0 if self._talk_started_at else 0.0
         self.recording = False
+        hw_peak = 0
+        mic_desc = "默认麦克风"
+        extra_chunks: list[bytes] = []
+        if self.mic is not None:
+            mic_desc, hw_peak, extra_chunks = self.mic.finish_utterance()
         self._tracker.notify_user_activity()
         if self.ws is None:
             return
+        queued: list[bytes] = []
         while not self.mic_queue.empty():
-            chunk = self.mic_queue.get_nowait()
-            await self._append_audio(chunk)
-        obs_peak = max(self.peak_level, hw_peak)
-        mic_desc = self.mic.active_description if self.mic else "默认麦克风"
-        if self.bytes_sent < self._min_commit_bytes() and self.voiced_chunks < MIN_VOICED_CHUNKS:
+            queued.append(self.mic_queue.get_nowait())
+        queued.extend(extra_chunks)
+
+        if hold_ms < MIN_HOLD_MS:
             if self._prefetch_task and not self._prefetch_task.done():
                 self._prefetch_task.cancel()
             await self._send({"type": "input_audio_buffer.clear"})
-            self.log("（按键太短，已防误触忽略）")
+            self.log(f"（按太快松手了：仅按住 {int(hold_ms)} 毫秒，请【按住热键不放】说完再松开）")
             return
-        if obs_peak < MIN_UTTERANCE_PEAK or self.voiced_chunks < MIN_VOICED_CHUNKS:
+
+        prelim_peak = max([self.peak_level, hw_peak] + [_chunk_peak_and_mean(c)[0] for c in queued])
+        if prelim_peak <= DEAD_MIC_PEAK:
             if self._prefetch_task and not self._prefetch_task.done():
                 self._prefetch_task.cancel()
             if self.player:
                 self.player.beep("warn")
-            if obs_peak <= 20:
-                self.log(
-                    f"⚠ 麦克风完全静音（实测峰值 {obs_peak}，监听设备: {mic_desc}），"
-                    "请检查耳机电源/麦克风物理静音开关，或在面板「麦克风」下拉里切换。"
-                )
-            else:
-                self.log(
-                    f"⚠ 声音过轻或误触热键（实测峰值 {obs_peak}，设备: {mic_desc}），本次零消耗跳过。"
-                )
+            self.log(
+                f"⚠ 麦克风完全无声音（实测峰值 {prelim_peak}，设备: {mic_desc}），"
+                "请检查耳机麦物理静音开关，或点面板「测麦」检查设备。"
+            )
             await self._send({"type": "input_audio_buffer.clear"})
             return
-        await self._send({"type": "input_audio_buffer.commit"})
+
+        boost = min(10.0, 3600.0 / prelim_peak) if prelim_peak < 1600 else 1.0
+        for chunk in queued:
+            await self._append_audio(scale_pcm16(chunk, boost) if boost >= 1.4 else chunk)
+
+        if self.bytes_sent < (self.MIC_RATE * 2 // 10):
+            if self._prefetch_task and not self._prefetch_task.done():
+                self._prefetch_task.cancel()
+            await self._send({"type": "input_audio_buffer.clear"})
+            return
+
+        # 关键顺序铁律：必须先注入[战局参考快照]，再 commit 玩家的语音条目！
+        # 确保玩家的语音提问永远处于对话最后一条，彻底杜绝快照反客为主导致模型答非所问去念 call！
         state = await self._consume_prefetch()
         await self._inject_fresh_state(state, slim_proactive=False)
+        await self._send({"type": "input_audio_buffer.commit"})
         await self._send({"type": "response.create"})
         self.log("… 思考中")
 
@@ -1649,7 +1668,7 @@ class VoiceCoach:
         return fetch_best_context()
 
     async def _inject_fresh_state(self, state: dict | None = None, *, slim_proactive: bool = False) -> None:
-        """把此刻的最新战局压缩快照作为单条消息塞进对话并删除上一帧，杜绝模型翻旧账与冗余字段浪费。"""
+        """把此刻的最新战局压缩快照作为背景参考塞进对话并删除上一帧（必须在 commit 玩家语音之前执行，避免盖住玩家问题）。"""
         try:
             if state is None:
                 state = await asyncio.to_thread(self._fetch_context)
@@ -1660,7 +1679,12 @@ class VoiceCoach:
             self._last_idle_stub = compact_body if is_idle_stub else None
 
             stamp = format_state_stamp(state)
-            text = f"[战局快照｜{datetime.now().strftime('%H:%M:%S')}｜{stamp}]\n{compact_body}"
+            header_note = (
+                "仅供系统主动提醒使用"
+                if slim_proactive
+                else "背景参考数据，非玩家提问！紧随其后的语音才是玩家的问题，必须优先正面回答玩家问的事"
+            )
+            text = f"[战局参考快照({header_note})｜{datetime.now().strftime('%H:%M:%S')}｜{stamp}]\n{compact_body}"
             if self._last_inject_id:
                 await self._send(
                     {"type": "conversation.item.delete", "item_id": self._last_inject_id}
@@ -1690,11 +1714,9 @@ class VoiceCoach:
 
     async def _append_audio(self, chunk: bytes) -> None:
         self.bytes_sent += len(chunk)
-        chunk_peak, mean_abs = _chunk_peak_and_mean(chunk)
+        chunk_peak, _ = _chunk_peak_and_mean(chunk)
         if chunk_peak > self.peak_level:
             self.peak_level = chunk_peak
-        if chunk_peak >= VOICED_CHUNK_PEAK and mean_abs >= VOICED_CHUNK_MEAN:
-            self.voiced_chunks += 1
         await self._send(
             {"type": "input_audio_buffer.append", "audio": base64.b64encode(chunk).decode("ascii")}
         )

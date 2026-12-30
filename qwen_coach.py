@@ -102,7 +102,8 @@ class QwenCoach(VoiceCoach):
     def _build_state_block(self, state: dict | None, *, slim_proactive: bool = False) -> str:
         compact_body = vc.compact_state_for_llm(state, slim_proactive=slim_proactive)
         stamp = vc.format_state_stamp(state)
-        return f"[战局快照｜{datetime.now().strftime('%H:%M:%S')}｜{stamp}]\n{compact_body}"
+        note = "仅供主动提醒" if slim_proactive else "背景参考，玩家语音提问时必须第一句正面回答玩家的问题，严禁答非所问"
+        return f"[战局参考快照({note})｜{datetime.now().strftime('%H:%M:%S')}｜{stamp}]\n{compact_body}"
 
     async def _inject_fresh_state(self, state: dict | None = None, *, slim_proactive: bool = False) -> None:
         """最新压缩战局写进 instructions（内容未变时跳过冗余 session.update）。"""
